@@ -1,41 +1,56 @@
-# STM32-OutletGuard（「触安」Gen-1 Lite V2.1.2 固件）
+# STM32-OutletGuard（「触安」V3.0 固件）
 
-基于 **STM32G431CBT6**（CMake + ARM GCC + STM32 HAL）的固件仓库。当前阶段包含 **ADS1115 模数转换器驱动与硬件验证程序**。
+基于 **STM32G431CBT6**（DevEBox 开发板，CMake + ARM GCC + STM32 HAL）的在线插座老化监测与主动保护固件仓库。
 
-## 硬件引脚配置（与 V2.1.2 接线图一致）
+> 旧版 V2.1.2（ADS1115 硬件验证固件）已归档至 `../history_version/2.1.2/firmware_ads1115/`。
 
-| 外设 | 引脚 | 参数与用途 |
-|---|---|---|
-| `I2C1` | `PA15` (SCL), `PB7` (SDA) | 400 kHz（HSI 16 MHz，`TIMINGR=0x10320309`），接 ADS1115（`ADDR→GND`，地址 `0x48`） |
-| `USART2` | `PA2` (TX), `PA3` (RX) | 115200 8N1，接 3.3 V 逻辑 CH340（`PA2→RXD`，`PA3←TXD`） |
-| `GPIO` | `PC13`（开漏输出） | DevEBox 板载状态 LED（正常 1 Hz 慢闪，I²C 异常快闪） |
-| `GPIO` | `PB0`（推挽输出） | V2.1.2 低电平有源蜂鸣器模块（初始化置高关闭） |
-| `SYS` | `PA13` (SWDIO), `PA14` (SWCLK) | SWD-only（释放 `PA15`） |
+## 硬件引脚配置（与 V3.0 原理图 `OutletGuard_V3.kicad_sch` 一致）
 
-## ADS1115 验证流程说明
+| 外设 | 引脚 | 配置参数 | 用途 |
+|---|---|---|---|
+| `USART1` | `PA9` (TX, NOPULL), `PA10` (RX, PULLUP) | `4800 bps`, `9-bit + Even Parity` (`8E1`), 中断已开 | 接收隔离型 **HLW8032** 交流电量计模块（仅接模块 `TX → PA10`，每 50 ms 主动发送 24 字节） |
+| `USART2` | `PA2` (TX, NOPULL), `PA3` (RX, PULLUP) | `115200 bps`, `8N1` | 接 3.3 V 逻辑 **CH340** USB-TTL 调试串口（`PA2 → RXD`, `PA3 ← TXD`） |
+| `USART3` | `PB10` (TX, NOPULL), `PB11` (RX, PULLUP) | `9600 bps`, `8N1`, 中断已开 | 连接 **NTA8A01_232_5V** 温度模块 Modbus RTU（`PB10 → B-R/RXD`, `PB11 ← A+T/TXD`） |
+| `GPIO` | `PB1` (推挽输出, 下拉, 初始 LOW) | `OUTPUT_PP`, `PULLDOWN`, `RESET` | 继电器 **K1**（0.6–0.8 s 探测电阻支路脉冲开关，默认断开） |
+| `GPIO` | `PB2` (推挽输出, 下拉, 初始 LOW) | `OUTPUT_PP`, `PULLDOWN`, `RESET` | 继电器 **K2**（主负载安全保护开关，默认断开） |
+| `GPIO` | `PB0` (推挽输出, 上拉, 初始 HIGH) | `OUTPUT_PP`, `PULLUP`, `SET` | 3.3 V 低电平触发有源蜂鸣器（蓝色 `MH-FMD`，`VCC` 务必接 `3.3V`，上电默认静音；若用高电平触发蜂鸣器可改回下拉 + 默认 `RESET` 并对调 `main.c` 中 `BUZZER_ON_STATE`/`BUZZER_OFF_STATE`） |
+| `GPIO` | `PB3` / `PB4` / `PB5` (推挽输出, 初始 LOW) | `OUTPUT_PP`, `NOPULL`, `RESET` | 外接三色状态指示灯（绿 / 黄 / 红） |
+| `GPIO` | `PA0` (输入, 上拉) | `INPUT`, `PULLUP` | DevEBox 板载按键 `K1`（低电平按下） |
+| `GPIO` | `PC13` (开漏输出, 初始 LOW) | `OUTPUT_OD`, `NOPULL`, `RESET` | DevEBox 板载状态 LED `D2`（低电平点亮） |
+| `SYS` | `PA13` (SWDIO), `PA14` (SWCLK) | `Serial Wire`, `DisableDeadBatterySignals` | **CMSIS-DAP** 调试与烧录接口（`openocd_dap.cfg`） |
 
-烧录后打开串口助手（`115200 8N1`），程序会依次自动执行：
+> **时钟配置**：内部 HSI `16 MHz` 直驱（`SYSCLK = HCLK = APB1 = APB2 = 16 MHz`）。
+> **供电注意**：DevEBox 开发板 Type-C `VBUS` 与 `5V` 排针直通且无防倒灌二极管，调试时请仅保留单一供电来源，严禁与隔离 5 V 模块（`HLK-PM01`）同时供电。
 
-1. **I²C1 全总线扫描（`0x03..0x77`）**：确认 `0x48` 应答；若扫描到 `0x49..0x4B` 会提示核对 `ADDR→GND`。
-2. **配置寄存器写/回读自检（`0x01`）**：写入测试配置并回读比对 bits `[14:0]`，验证 I²C 读写完整性。
-3. **单次转换与 `OS` 标志轮询测试（475 SPS）**：触发单次采样并计时等待转换完成，验证 ADS1115 内部 ADC 核心工作正常。
-4. **1 Hz 实时通道读数（适配 V2.1.2 前端）**：
-   - 单端 `AIN0–AIN3`（`FSR = ±4.096 V`）：自动检查 `AIN0/AIN1` 静态无源偏置是否位于 `1.65 V` 附近（`BIAS_OK`），以及 `AIN2/AIN3` 接地/断线状态；
-   - 差分 `AIN0–AIN1`（`FSR = ±2.048 V`）：输出原始码、毫伏及按 1/21 衰减换算的瞬时负载电压；
-   - 差分 `AIN2–AIN3`（`FSR = ±0.256 V`）：输出原始码、毫伏及按 5 mΩ 分流器换算的瞬时电流。
+## 弱电外设联调测试程序说明
 
-> 若复位时 I²C 总线被异常拉死，程序启动与故障重试前会自动发送 9 个 SCL 时钟脉冲执行总线恢复。
+烧录后自动执行一轮上电自检（绿/黄/红 LED 依次点亮 → 蜂鸣器短鸣 2 声 → 继电器 `K1`/`K2` 依次吸合 500 ms 后断开 → NTA8A01 首次读温），随后进入 1 Hz 实时测温与心跳闪烁模式（按一下板载按键 `PA0` 可重新触发完整自检）。
 
-## 编译方式
+通过 CH340 串口助手（`115200 8N1`）发送单个字符即可手动测试（无需回车）：
+- `a`：重新跑完整自检
+- `1` / `2`：切换继电器 `K1`（`PB1`）/ `K2`（`PB2`）吸合与断开
+- `0`：全部安全关闭并恢复三色灯自动温控指示
+- `b` / `m`：`b` 蜂鸣器短鸣 150 ms，`m` 切换常响/静音
+- `g` / `y` / `r`：手动切换绿/黄/红 LED
+- `t`：读取一次 NTA8A01 并打印收发原始 HEX 报文
+- `h`：打印帮助菜单
 
-在 VS Code（STM32Cube 扩展）中直接选择 `Debug` Preset 构建，或在命令行使用已安装的 STM32Cube CMake/Ninja/ARM GCC 工具链：
+## 编译与烧录方式
+
+在 VS Code 中可直接运行 `.vscode/tasks.json` 预置任务，或在命令行使用已安装的 STM32Cube 工具链：
 
 ```powershell
 cmake --preset Debug
 cmake --build --preset Debug
 ```
 
-## 关联仓库
+使用 CMSIS-DAP + OpenOCD 烧录：
 
-- 项目文档与施工图：<https://github.com/OutletGuard/Project-OutletGuard>
-- 单片机芯片与开发板资料：<https://github.com/OutletGuard/Resources>
+```powershell
+openocd -f openocd_dap.cfg -c "program build/Debug/OutletGuard.elf verify reset exit"
+```
+
+## 关联文档与仓库
+
+- 项目方案、BOM 与 V3.0 KiCad 原理图：`../Project-OutletGuard/`
+- 芯片与模块资料（DevEBox / HLW8032 / NTA8A01 / MH-FMD）：`../Resources/`

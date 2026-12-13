@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : OutletGuard V2.1.2 - ADS1115 ADC Verification Firmware
+  * @brief          : Main program body
   ******************************************************************************
   * @attention
   *
@@ -21,8 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "ads1115.h"
+#include "nta8a01.h"
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 /* USER CODE END Includes */
@@ -34,15 +35,40 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define LED_GPIO_PORT          GPIOC
-#define LED_GPIO_PIN           GPIO_PIN_13
-#define BUZZER_GPIO_PORT       GPIOB
-#define BUZZER_GPIO_PIN        GPIO_PIN_0
+/* ---- Hardware Pin Mapping (OutletGuard V3.0) ---- */
+#define BUZZER_PORT           GPIOB
+#define BUZZER_PIN            GPIO_PIN_0
+/* Blue MH-FMD 3.3V buzzer: Active-LOW (RESET=ON, SET=OFF, VCC MUST be 3.3V) */
+#define BUZZER_ON_STATE       GPIO_PIN_RESET
+#define BUZZER_OFF_STATE      GPIO_PIN_SET
 
-/* V2.1.2 H/L passive bias expected window around 1.65 V (100k/100k on 3.3V) */
-#define V212_BIAS_MIN_MV       (1350)
-#define V212_BIAS_MAX_MV       (1950)
-#define V212_HL_DIV_RATIO      (21)   /* (1 MOhm + 50 kOhm) / 50 kOhm */
+#define RELAY_K1_PORT         GPIOB
+#define RELAY_K1_PIN          GPIO_PIN_1
+#define RELAY_K2_PORT         GPIOB
+#define RELAY_K2_PIN          GPIO_PIN_2
+/* Default Active-HIGH relays (swap if your relay module is Active-LOW) */
+#define RELAY_ON_STATE        GPIO_PIN_SET
+#define RELAY_OFF_STATE       GPIO_PIN_RESET
+
+#define LED_G_PORT            GPIOB
+#define LED_G_PIN             GPIO_PIN_3
+#define LED_Y_PORT            GPIOB
+#define LED_Y_PIN             GPIO_PIN_4
+#define LED_R_PORT            GPIOB
+#define LED_R_PIN             GPIO_PIN_5
+#define LED_ON_STATE          GPIO_PIN_SET
+#define LED_OFF_STATE         GPIO_PIN_RESET
+
+/* DevEBox on-board LED (PC13, Active-LOW) & Key K1 (PA0, Active-LOW) */
+#define BOARD_LED_PORT        GPIOC
+#define BOARD_LED_PIN         GPIO_PIN_13
+#define BOARD_KEY_PORT        GPIOA
+#define BOARD_KEY_PIN         GPIO_PIN_0
+
+/* Auto temperature LED thresholds (unit: 0.1 C) */
+#define TEMP_WARN_X10         450   /* >= 45.0 C -> Yellow */
+#define TEMP_ALARM_X10        600   /* >= 60.0 C -> Red blink */
+#define TEMP_POLL_MS          1000U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -51,169 +77,308 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-I2C_HandleTypeDef hi2c1;
+UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
+UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
-static ADS1115_Handle_t g_ads;
+static bool g_k1_on = false;
+static bool g_k2_on = false;
+static bool g_beep_on = false;
+static bool g_led_g = false;
+static bool g_led_y = false;
+static bool g_led_r = false;
+static bool g_manual_led_mode = false;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
-static void MX_I2C1_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_USART3_UART_Init(void);
 /* USER CODE BEGIN PFP */
-static void uart_printf(const char *fmt, ...);
-static void i2c1_bus_recover(void);
-static bool run_ads1115_selftest(void);
-static void format_mv_signed(char *buf, size_t len, int32_t uv);
+static void UART2_Printf(const char *fmt, ...);
+static void Set_Buzzer(bool on);
+static void Buzzer_Beep(uint32_t ms);
+static void Set_RelayK1(bool on);
+static void Set_RelayK2(bool on);
+static void Set_LEDs(bool g, bool y, bool r);
+static void Print_Hex(const uint8_t *buf, uint8_t len);
+static void Print_TempReading(const NTA8A01_Reading_t *rd, bool verbose_hex);
+static void Print_Help(void);
+static void Run_SelfTest(void);
+static void Handle_SerialCommand(uint8_t ch);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static void uart_printf(const char *fmt, ...)
+static void UART2_Printf(const char *fmt, ...)
 {
   char buf[256];
-  va_list ap;
-  va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
 
-  if (n > 0) {
-    uint16_t tx_len = (n < (int)sizeof(buf)) ? (uint16_t)n : (uint16_t)(sizeof(buf) - 1U);
-    (void)HAL_UART_Transmit(&huart2, (uint8_t *)buf, tx_len, 100U);
+  if (n > 0)
+  {
+    uint16_t len = (n < (int)sizeof(buf)) ? (uint16_t)n : (uint16_t)(sizeof(buf) - 1U);
+    HAL_UART_Transmit(&huart2, (uint8_t *)buf, len, 100U);
   }
 }
 
-/**
- * @brief Release a stuck I2C1 bus (e.g., MCU reset mid-transaction) by clocking 9 SCL pulses.
- */
-static void i2c1_bus_recover(void)
+static void Set_Buzzer(bool on)
 {
-  GPIO_InitTypeDef gpio = {0};
-
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  __HAL_RCC_GPIOB_CLK_ENABLE();
-
-  /* Configure PA15 (SCL) and PB7 (SDA) as open-drain GPIO outputs */
-  gpio.Mode  = GPIO_MODE_OUTPUT_OD;
-  gpio.Pull  = GPIO_NOPULL;
-  gpio.Speed = GPIO_SPEED_FREQ_LOW;
-
-  gpio.Pin = GPIO_PIN_15;
-  HAL_GPIO_Init(GPIOA, &gpio);
-
-  gpio.Pin = GPIO_PIN_7;
-  HAL_GPIO_Init(GPIOB, &gpio);
-
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
-  HAL_Delay(1U);
-
-  for (int i = 0; i < 9; ++i) {
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
-    HAL_Delay(1U);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-    HAL_Delay(1U);
-  }
-
-  /* Generate STOP condition: SDA low -> SCL high -> SDA high */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
-  HAL_Delay(1U);
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET);
-  HAL_Delay(1U);
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
-  HAL_Delay(1U);
+  g_beep_on = on;
+  HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, on ? BUZZER_ON_STATE : BUZZER_OFF_STATE);
 }
 
-/**
- * @brief Format microvolts as signed millivolts with 2 decimal digits (e.g., "+1650.25 mV").
- */
-static void format_mv_signed(char *buf, size_t len, int32_t uv)
+static void Buzzer_Beep(uint32_t ms)
 {
-  char sign = '+';
-  uint32_t abs_uv;
-  if (uv < 0) {
-    sign = '-';
-    abs_uv = (uint32_t)(-uv);
-  } else {
-    abs_uv = (uint32_t)uv;
-  }
-  uint32_t mv_int  = abs_uv / 1000U;
-  uint32_t mv_frac = (abs_uv % 1000U) / 10U; /* 0.01 mV resolution */
-  (void)snprintf(buf, len, "%c%lu.%02lu mV", sign, (unsigned long)mv_int, (unsigned long)mv_frac);
+  Set_Buzzer(true);
+  HAL_Delay(ms);
+  Set_Buzzer(false);
 }
 
-static bool run_ads1115_selftest(void)
+static void Set_RelayK1(bool on)
 {
-  uart_printf("\r\n============================================================\r\n");
-  uart_printf("[OutletGuard V2.1.2] ADS1115 ADC Verification Firmware\r\n");
-  uart_printf("MCU: STM32G431CBT6 | SYSCLK: %lu Hz\r\n", (unsigned long)HAL_RCC_GetSysClockFreq());
-  uart_printf("I2C1: PA15(SCL) / PB7(SDA) 400kHz | USART2: PA2/PA3 115200\r\n");
-  uart_printf("Target ADS1115 7-bit addr: 0x%02X (ADDR->GND)\r\n", ADS1115_I2C_ADDR_GND);
-  uart_printf("============================================================\r\n");
+  g_k1_on = on;
+  HAL_GPIO_WritePin(RELAY_K1_PORT, RELAY_K1_PIN, on ? RELAY_ON_STATE : RELAY_OFF_STATE);
+}
 
-  /* Step 1: Full I2C1 bus scan */
-  uart_printf("[1/3] Scanning I2C1 bus (0x03..0x77)...\r\n");
-  int found_count = 0;
-  bool found_0x48 = false;
-  for (uint8_t addr = 0x03U; addr <= 0x77U; ++addr) {
-    if (HAL_I2C_IsDeviceReady(&hi2c1, ADS1115_I2C_ADDR_7BIT_TO_8(addr), 2U, 10U) == HAL_OK) {
-      uart_printf("  -> Found I2C device at 0x%02X", addr);
-      if (addr == ADS1115_I2C_ADDR_GND) {
-        uart_printf("  <-- ADS1115 (ADDR=GND)");
-        found_0x48 = true;
-      } else if (addr >= 0x49U && addr <= 0x4BU) {
-        uart_printf("  <-- Possible ADS1115 (check ADDR->GND wiring!)");
-      }
-      uart_printf("\r\n");
-      found_count++;
+static void Set_RelayK2(bool on)
+{
+  g_k2_on = on;
+  HAL_GPIO_WritePin(RELAY_K2_PORT, RELAY_K2_PIN, on ? RELAY_ON_STATE : RELAY_OFF_STATE);
+}
+
+static void Set_LEDs(bool g, bool y, bool r)
+{
+  g_led_g = g;
+  g_led_y = y;
+  g_led_r = r;
+  HAL_GPIO_WritePin(LED_G_PORT, LED_G_PIN, g ? LED_ON_STATE : LED_OFF_STATE);
+  HAL_GPIO_WritePin(LED_Y_PORT, LED_Y_PIN, y ? LED_ON_STATE : LED_OFF_STATE);
+  HAL_GPIO_WritePin(LED_R_PORT, LED_R_PIN, r ? LED_ON_STATE : LED_OFF_STATE);
+}
+
+static void Print_Hex(const uint8_t *buf, uint8_t len)
+{
+  if (len == 0U)
+  {
+    UART2_Printf("(none)");
+    return;
+  }
+  for (uint8_t i = 0; i < len; i++)
+  {
+    UART2_Printf("%02X%s", buf[i], (i + 1U < len) ? " " : "");
+  }
+}
+
+static void Print_TempReading(const NTA8A01_Reading_t *rd, bool verbose_hex)
+{
+  if (verbose_hex)
+  {
+    UART2_Printf("  [NTA8A01] TX(8): ");
+    Print_Hex(rd->tx_buf, 8U);
+    UART2_Printf("\r\n  [NTA8A01] RX(%u): ", rd->rx_len);
+    Print_Hex(rd->rx_buf, rd->rx_len);
+    UART2_Printf("\r\n");
+  }
+
+  if (rd->status == NTA8A01_OK)
+  {
+    int16_t t = rd->temp_x10;
+    const char *sign = (t < 0) ? "-" : "";
+    int16_t abs_t = (t < 0) ? (int16_t)(-t) : t;
+    UART2_Printf("T=%s%d.%d C (raw=0x%04X)", sign, abs_t / 10, abs_t % 10, rd->raw_reg);
+  }
+  else
+  {
+    UART2_Printf("T=ERR[%s]", NTA8A01_StatusStr(rd->status));
+  }
+}
+
+static void Print_Help(void)
+{
+  UART2_Printf("\r\n================================================\r\n");
+  UART2_Printf("  OutletGuard V3.0 Hardware Bring-Up Test\r\n");
+  UART2_Printf("  Pins: PB0=BEEP(Lo) PB1=K1 PB2=K2\r\n");
+  UART2_Printf("        PB3=LED_G PB4=LED_Y PB5=LED_R\r\n");
+  UART2_Printf("        PB10/PB11=USART3(NTA8A01 9600 8N1)\r\n");
+  UART2_Printf("        PA0=KEY_K1(Auto-Test) PC13=BoardLED\r\n");
+  UART2_Printf("------------------------------------------------\r\n");
+  UART2_Printf("  Commands (send single char, no Enter needed):\r\n");
+  UART2_Printf("    a : Run full self-test (LED->Beep->K1->K2->Temp)\r\n");
+  UART2_Printf("    1 : Toggle Relay K1 (PB1)\r\n");
+  UART2_Printf("    2 : Toggle Relay K2 (PB2)\r\n");
+  UART2_Printf("    0 : All OFF (K1/K2/Beep OFF, LED auto mode)\r\n");
+  UART2_Printf("    b : Buzzer short beep (150 ms)\r\n");
+  UART2_Printf("    m : Toggle Buzzer continuous ON/OFF\r\n");
+  UART2_Printf("    g / y / r : Toggle Green / Yellow / Red LED\r\n");
+  UART2_Printf("    t : Read NTA8A01 once with raw HEX dump\r\n");
+  UART2_Printf("    h : Show this help\r\n");
+  UART2_Printf("================================================\r\n");
+}
+
+static void Run_SelfTest(void)
+{
+  UART2_Printf("\r\n>>> [SELF-TEST START] <<<\r\n");
+
+  /* Safe initial state */
+  Set_RelayK1(false);
+  Set_RelayK2(false);
+  Set_Buzzer(false);
+  Set_LEDs(false, false, false);
+
+  /* 1. Tri-color LED test */
+  UART2_Printf("1) LED test: GREEN (PB3)...\r\n");
+  Set_LEDs(true, false, false);
+  HAL_Delay(400U);
+
+  UART2_Printf("   LED test: YELLOW (PB4)...\r\n");
+  Set_LEDs(false, true, false);
+  HAL_Delay(400U);
+
+  UART2_Printf("   LED test: RED (PB5)...\r\n");
+  Set_LEDs(false, false, true);
+  HAL_Delay(400U);
+
+  UART2_Printf("   LED test: ALL ON...\r\n");
+  Set_LEDs(true, true, true);
+  HAL_Delay(400U);
+  Set_LEDs(false, false, false);
+
+  /* 2. Buzzer test */
+  UART2_Printf("2) Buzzer test (PB0 Active-LOW): 2 short beeps...\r\n");
+  Buzzer_Beep(120U);
+  HAL_Delay(120U);
+  Buzzer_Beep(120U);
+  HAL_Delay(250U);
+
+  /* 3. Relay K1 & K2 test */
+  UART2_Printf("3) Relay K1 (PB1) ON for 500 ms...\r\n");
+  Set_RelayK1(true);
+  HAL_Delay(500U);
+  Set_RelayK1(false);
+  UART2_Printf("   Relay K1 OFF.\r\n");
+  HAL_Delay(350U);
+
+  UART2_Printf("4) Relay K2 (PB2) ON for 500 ms...\r\n");
+  Set_RelayK2(true);
+  HAL_Delay(500U);
+  Set_RelayK2(false);
+  UART2_Printf("   Relay K2 OFF.\r\n");
+  HAL_Delay(200U);
+
+  /* 4. NTA8A01 Temperature sensor test */
+  UART2_Printf("5) NTA8A01 Modbus RTU test (USART3 9600 8N1)...\r\n");
+  NTA8A01_Reading_t rd;
+  NTA8A01_ReadTemp(&huart3, NTA8A01_DEFAULT_ADDR, 250U, &rd);
+  UART2_Printf("   Result: ");
+  Print_TempReading(&rd, true);
+  UART2_Printf("\r\n");
+
+  if (rd.status == NTA8A01_ERR_TIMEOUT)
+  {
+    UART2_Printf("   [HINT] No reply: check 5V/GND and TX/RX crossover:\r\n");
+    UART2_Printf("          NTA8A01 A+T(TXD) -> PB11(RX), B-R(RXD) <- PB10(TX)\r\n");
+  }
+  else if (rd.status == NTA8A01_ERR_PROBE_OPEN)
+  {
+    UART2_Printf("   [HINT] Module replied OK, but NTC probe is unplugged/open (0xF555)!\r\n");
+  }
+
+  g_manual_led_mode = false;
+  UART2_Printf(">>> [SELF-TEST DONE] <<<\r\n\r\n");
+}
+
+static void Handle_SerialCommand(uint8_t ch)
+{
+  if ((ch == '\r') || (ch == '\n') || (ch == ' '))
+  {
+    return;
+  }
+
+  /* Lowercase fold */
+  if ((ch >= 'A') && (ch <= 'Z'))
+  {
+    ch = (uint8_t)(ch - 'A' + 'a');
+  }
+
+  switch (ch)
+  {
+    case 'a':
+      Run_SelfTest();
+      break;
+
+    case '1':
+      Set_RelayK1(!g_k1_on);
+      UART2_Printf("[CMD] Relay K1 (PB1) -> %s\r\n", g_k1_on ? "ON" : "OFF");
+      break;
+
+    case '2':
+      Set_RelayK2(!g_k2_on);
+      UART2_Printf("[CMD] Relay K2 (PB2) -> %s\r\n", g_k2_on ? "ON" : "OFF");
+      break;
+
+    case '0':
+      Set_RelayK1(false);
+      Set_RelayK2(false);
+      Set_Buzzer(false);
+      g_manual_led_mode = false;
+      Set_LEDs(false, false, false);
+      UART2_Printf("[CMD] ALL OFF, LED restored to AUTO mode.\r\n");
+      break;
+
+    case 'b':
+      UART2_Printf("[CMD] Buzzer beep 150 ms\r\n");
+      Buzzer_Beep(150U);
+      break;
+
+    case 'm':
+      Set_Buzzer(!g_beep_on);
+      UART2_Printf("[CMD] Buzzer (PB0) -> %s\r\n", g_beep_on ? "ON" : "OFF");
+      break;
+
+    case 'g':
+      g_manual_led_mode = true;
+      Set_LEDs(!g_led_g, g_led_y, g_led_r);
+      UART2_Printf("[CMD] Manual LED -> G:%d Y:%d R:%d\r\n", g_led_g, g_led_y, g_led_r);
+      break;
+
+    case 'y':
+      g_manual_led_mode = true;
+      Set_LEDs(g_led_g, !g_led_y, g_led_r);
+      UART2_Printf("[CMD] Manual LED -> G:%d Y:%d R:%d\r\n", g_led_g, g_led_y, g_led_r);
+      break;
+
+    case 'r':
+      g_manual_led_mode = true;
+      Set_LEDs(g_led_g, g_led_y, !g_led_r);
+      UART2_Printf("[CMD] Manual LED -> G:%d Y:%d R:%d\r\n", g_led_g, g_led_y, g_led_r);
+      break;
+
+    case 't':
+    {
+      NTA8A01_Reading_t rd;
+      NTA8A01_ReadTemp(&huart3, NTA8A01_DEFAULT_ADDR, 250U, &rd);
+      UART2_Printf("[CMD] ");
+      Print_TempReading(&rd, true);
+      UART2_Printf("\r\n");
+      break;
     }
-  }
-  if (found_count == 0) {
-    uart_printf("  [FAIL] No I2C device responded! Check 3V3, GND, PA15(SCL), PB7(SDA), pull-ups.\r\n");
-    return false;
-  }
-  if (!found_0x48) {
-    uart_printf("  [FAIL] Expected ADS1115 at 0x48 not found.\r\n");
-    return false;
-  }
-  uart_printf("  [PASS] ADS1115 ACK at 0x48.\r\n");
 
-  /* Step 2: Config register write / readback test */
-  uart_printf("[2/3] Testing ADS1115 Config register (0x01) write/readback...\r\n");
-  uint16_t init_cfg = 0U, rb_cfg = 0U;
-  HAL_StatusTypeDef st = ADS1115_SelfTestConfigReg(&g_ads, &init_cfg, &rb_cfg);
-  if (st != HAL_OK) {
-    uart_printf("  [FAIL] Config reg test failed (st=%d, init=0x%04X, rb=0x%04X).\r\n",
-                (int)st, init_cfg, rb_cfg);
-    return false;
-  }
-  uart_printf("  [PASS] init_cfg=0x%04X, readback=0x%04X (bits[14:0] matched).\r\n", init_cfg, rb_cfg);
+    case 'h':
+    case '?':
+      Print_Help();
+      break;
 
-  /* Step 3: Single-shot conversion timing & OS flag transition test */
-  uart_printf("[3/3] Testing single-shot conversion (475 SPS, OS polling)...\r\n");
-  int16_t raw = 0;
-  uint32_t elapsed_ms = 0U;
-  st = ADS1115_ReadSingleShot(&g_ads,
-                              ADS1115_MUX_SE_0,
-                              ADS1115_PGA_4_096V,
-                              ADS1115_DR_475SPS,
-                              &raw,
-                              &elapsed_ms);
-  if (st != HAL_OK) {
-    uart_printf("  [FAIL] Conversion failed (st=%d).\r\n", (int)st);
-    return false;
+    default:
+      UART2_Printf("[CMD] Unknown '%c' (send 'h' for help)\r\n", ch);
+      break;
   }
-  char vbuf[24];
-  format_mv_signed(vbuf, sizeof(vbuf), ADS1115_RawToMicrovolts(raw, ADS1115_PGA_4_096V));
-  uart_printf("  [PASS] Conversion completed in %lu ms (AIN0 raw=%d, %s).\r\n",
-              (unsigned long)elapsed_ms, (int)raw, vbuf);
-  uart_printf("------------------------------------------------------------\r\n");
-  uart_printf("ALL ADS1115 SELF-TESTS PASSED! Starting live 1 Hz readout...\r\n");
-  uart_printf("------------------------------------------------------------\r\n");
-  return true;
 }
 /* USER CODE END 0 */
 
@@ -246,111 +411,109 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
-  i2c1_bus_recover();
-  MX_I2C1_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
+  MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
-  ADS1115_Init(&g_ads, &hi2c1, ADS1115_I2C_ADDR_GND);
-  HAL_Delay(50U);
+  /* Turn off on-board PC13 LED (Active-LOW) initially */
+  HAL_GPIO_WritePin(BOARD_LED_PORT, BOARD_LED_PIN, GPIO_PIN_SET);
+  /* Ensure safe default outputs */
+  Set_RelayK1(false);
+  Set_RelayK2(false);
+  Set_Buzzer(false);
+  Set_LEDs(false, false, false);
 
-  bool adc_ok = run_ads1115_selftest();
-  uint32_t sample_idx = 0U;
+  HAL_Delay(200U); /* Wait for peripherals & NTA8A01 power-up */
+  Print_Help();
+  Run_SelfTest();
+
+  uint32_t last_poll_tick = HAL_GetTick();
+  uint32_t poll_cnt = 0U;
+  bool red_blink = false;
+  bool key_latched = false;
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    /* 1. Non-blocking USART2 command check */
+    if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_ORE) != RESET)
+    {
+      __HAL_UART_CLEAR_OREFLAG(&huart2);
+    }
+    if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_RXNE) != RESET)
+    {
+      uint8_t cmd = (uint8_t)(huart2.Instance->RDR & 0xFFU);
+      Handle_SerialCommand(cmd);
+    }
+
+    /* 2. On-board Key K1 (PA0, Active-LOW) triggers full self-test */
+    if (HAL_GPIO_ReadPin(BOARD_KEY_PORT, BOARD_KEY_PIN) == GPIO_PIN_RESET)
+    {
+      if (!key_latched)
+      {
+        HAL_Delay(30U);
+        if (HAL_GPIO_ReadPin(BOARD_KEY_PORT, BOARD_KEY_PIN) == GPIO_PIN_RESET)
+        {
+          key_latched = true;
+          UART2_Printf("[KEY] PA0 pressed -> re-running self-test\r\n");
+          Run_SelfTest();
+        }
+      }
+    }
+    else
+    {
+      key_latched = false;
+    }
+
+    /* 3. Periodic 1 Hz NTA8A01 polling & heartbeat */
+    uint32_t now = HAL_GetTick();
+    if ((now - last_poll_tick) >= TEMP_POLL_MS)
+    {
+      last_poll_tick = now;
+      poll_cnt++;
+
+      HAL_GPIO_TogglePin(BOARD_LED_PORT, BOARD_LED_PIN);
+
+      NTA8A01_Reading_t rd;
+      NTA8A01_ReadTemp(&huart3, NTA8A01_DEFAULT_ADDR, 200U, &rd);
+
+      if (!g_manual_led_mode)
+      {
+        if (rd.status != NTA8A01_OK)
+        {
+          red_blink = !red_blink;
+          Set_LEDs(false, false, red_blink);
+        }
+        else if (rd.temp_x10 >= TEMP_ALARM_X10)
+        {
+          red_blink = !red_blink;
+          Set_LEDs(false, false, red_blink);
+        }
+        else if (rd.temp_x10 >= TEMP_WARN_X10)
+        {
+          Set_LEDs(false, true, false);
+        }
+        else
+        {
+          Set_LEDs(true, false, false);
+        }
+      }
+
+      UART2_Printf("[%4lus] ", (unsigned long)poll_cnt);
+      Print_TempReading(&rd, false);
+      UART2_Printf(" | K1=%s K2=%s | LED(G/Y/R)=%d/%d/%d | BEEP=%s\r\n",
+                   g_k1_on ? "ON" : "OFF",
+                   g_k2_on ? "ON" : "OFF",
+                   g_led_g ? 1 : 0,
+                   g_led_y ? 1 : 0,
+                   g_led_r ? 1 : 0,
+                   g_beep_on ? "ON" : "OFF");
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    if (!adc_ok) {
-      /* Fast blink PC13 LED on error and retry every 2 seconds */
-      for (int i = 0; i < 6; ++i) {
-        HAL_GPIO_TogglePin(LED_GPIO_PORT, LED_GPIO_PIN);
-        HAL_Delay(150U);
-      }
-      HAL_I2C_DeInit(&hi2c1);
-      i2c1_bus_recover();
-      MX_I2C1_Init();
-      adc_ok = run_ads1115_selftest();
-      continue;
-    }
-
-    /* Read all 4 single-ended channels at +/-4.096 V (covers 0..3.3 V rail) */
-    const ADS1115_Mux_t se_mux[4] = {
-      ADS1115_MUX_SE_0, ADS1115_MUX_SE_1, ADS1115_MUX_SE_2, ADS1115_MUX_SE_3
-    };
-    int16_t se_raw[4] = {0};
-    int32_t se_uv[4]  = {0};
-    bool ok = true;
-
-    for (int ch = 0; ch < 4; ++ch) {
-      if (ADS1115_ReadSingleShot(&g_ads, se_mux[ch], ADS1115_PGA_4_096V,
-                                 ADS1115_DR_475SPS, &se_raw[ch], NULL) != HAL_OK) {
-        ok = false;
-        break;
-      }
-      se_uv[ch] = ADS1115_RawToMicrovolts(se_raw[ch], ADS1115_PGA_4_096V);
-    }
-
-    /* Read V2.1.2 differential channels:
-     *   AIN0-AIN1 (RL voltage via 1/21 divider): FSR = +/-2.048 V
-     *   AIN2-AIN3 (5 mOhm shunt):                FSR = +/-0.256 V
-     */
-    int16_t diff01_raw = 0, diff23_raw = 0;
-    if (ok) {
-      if (ADS1115_ReadSingleShot(&g_ads, ADS1115_MUX_DIFF_0_1, ADS1115_PGA_2_048V,
-                                 ADS1115_DR_475SPS, &diff01_raw, NULL) != HAL_OK) {
-        ok = false;
-      }
-    }
-    if (ok) {
-      if (ADS1115_ReadSingleShot(&g_ads, ADS1115_MUX_DIFF_2_3, ADS1115_PGA_0_256V,
-                                 ADS1115_DR_475SPS, &diff23_raw, NULL) != HAL_OK) {
-        ok = false;
-      }
-    }
-
-    if (!ok) {
-      uart_printf("[ERROR] ADS1115 I2C read failed at t=%lu ms! Re-running self-test...\r\n",
-                  (unsigned long)HAL_GetTick());
-      adc_ok = false;
-      continue;
-    }
-
-    int32_t diff01_uv = ADS1115_RawToMicrovolts(diff01_raw, ADS1115_PGA_2_048V);
-    int32_t diff23_uv = ADS1115_RawToMicrovolts(diff23_raw, ADS1115_PGA_0_256V);
-    int32_t est_vrl_mv = (diff01_uv * V212_HL_DIV_RATIO) / 1000; /* Instantaneous RL voltage (mV) */
-    int32_t est_i_ma   = diff23_uv / 5;                          /* Instantaneous current: uV / 5 mOhm = mA */
-
-    int32_t ain0_mv = se_uv[0] / 1000;
-    int32_t ain1_mv = se_uv[1] / 1000;
-    int32_t ain2_mv = se_uv[2] / 1000;
-    int32_t ain3_mv = se_uv[3] / 1000;
-
-    const char *hl_bias_tag = (ain0_mv >= V212_BIAS_MIN_MV && ain0_mv <= V212_BIAS_MAX_MV &&
-                               ain1_mv >= V212_BIAS_MIN_MV && ain1_mv <= V212_BIAS_MAX_MV)
-                              ? "BIAS_OK" : "CHECK_BIAS";
-    const char *k_gnd_tag   = (ain2_mv > -100 && ain2_mv < 100 && ain3_mv > -100 && ain3_mv < 100)
-                              ? "SHUNT_GND_OK" : "SHUNT_OPEN_OR_OFFSET";
-
-    char s_d01[24], s_d23[24];
-    format_mv_signed(s_d01, sizeof(s_d01), diff01_uv);
-    format_mv_signed(s_d23, sizeof(s_d23), diff23_uv);
-
-    sample_idx++;
-    uart_printf("#%04lu t=%lums | SE(mV): A0=%ld A1=%ld [%s] A2=%ld A3=%ld [%s]\r\n",
-                (unsigned long)sample_idx,
-                (unsigned long)HAL_GetTick(),
-                (long)ain0_mv, (long)ain1_mv, hl_bias_tag,
-                (long)ain2_mv, (long)ain3_mv, k_gnd_tag);
-    uart_printf("               | DIFF: (A0-A1)=%d (%s, RL~%ldmV) | (A2-A3)=%d (%s, I~%ldmA)\r\n",
-                (int)diff01_raw, s_d01, (long)est_vrl_mv,
-                (int)diff23_raw, s_d23, (long)est_i_ma);
-
-    HAL_GPIO_TogglePin(LED_GPIO_PORT, LED_GPIO_PIN);
-    HAL_Delay(1000U);
   }
   /* USER CODE END 3 */
 }
@@ -396,44 +559,51 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief I2C1 Initialization Function
+  * @brief USART1 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_I2C1_Init(void)
+static void MX_USART1_UART_Init(void)
 {
-  /* USER CODE BEGIN I2C1_Init 0 */
 
-  /* USER CODE END I2C1_Init 0 */
+  /* USER CODE BEGIN USART1_Init 0 */
 
-  /* USER CODE BEGIN I2C1_Init 1 */
+  /* USER CODE END USART1_Init 0 */
 
-  /* USER CODE END I2C1_Init 1 */
-  hi2c1.Instance = I2C1;
-  /* RM0440 16 MHz PCLK1 -> 400 kHz Fast-mode timing preset */
-  hi2c1.Init.Timing = 0x10320309U;
-  hi2c1.Init.OwnAddress1 = 0;
-  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c1.Init.OwnAddress2 = 0;
-  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
-  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 4800;
+  huart1.Init.WordLength = UART_WORDLENGTH_9B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_EVEN;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart1, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
   {
     Error_Handler();
   }
-  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart1, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN I2C1_Init 2 */
+  if (HAL_UARTEx_DisableFifoMode(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
 
-  /* USER CODE END I2C1_Init 2 */
+  /* USER CODE END USART1_Init 2 */
+
 }
 
 /**
@@ -485,6 +655,54 @@ static void MX_USART2_UART_Init(void)
 }
 
 /**
+  * @brief USART3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART3_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART3_Init 0 */
+
+  /* USER CODE END USART3_Init 0 */
+
+  /* USER CODE BEGIN USART3_Init 1 */
+
+  /* USER CODE END USART3_Init 1 */
+  huart3.Instance = USART3;
+  huart3.Init.BaudRate = 9600;
+  huart3.Init.WordLength = UART_WORDLENGTH_8B;
+  huart3.Init.StopBits = UART_STOPBITS_1;
+  huart3.Init.Parity = UART_PARITY_NONE;
+  huart3.Init.Mode = UART_MODE_TX_RX;
+  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart3.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart3, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart3, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART3_Init 2 */
+
+  /* USER CODE END USART3_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -501,22 +719,45 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  /* Configure GPIO pin Output Level:
-   *   PC13 HIGH = LED off (DevEBox active-low)
-   *   PB0  HIGH = V2.1.2 active-low buzzer off
-   */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);
 
-  /* Configure GPIO pin : PC13 (Status LED) */
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3|GPIO_PIN_4
+                          |GPIO_PIN_5, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /* Configure GPIO pin : PB0 (Buzzer module I/O, active-low) */
+  /*Configure GPIO pin : PA0 */
   GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PB0 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PB1 PB2 */
+  GPIO_InitStruct.Pin = GPIO_PIN_1|GPIO_PIN_2;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PB3 PB4 PB5 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
