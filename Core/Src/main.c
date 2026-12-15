@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "hlw8032.h"
 #include "nta8a01.h"
 #include <stdarg.h>
 #include <stdbool.h>
@@ -89,6 +90,7 @@ static bool g_led_g = false;
 static bool g_led_y = false;
 static bool g_led_r = false;
 static bool g_manual_led_mode = false;
+static bool g_hlw_use_8e1 = true;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -105,6 +107,9 @@ static void Set_RelayK1(bool on);
 static void Set_RelayK2(bool on);
 static void Set_LEDs(bool g, bool y, bool r);
 static void Print_Hex(const uint8_t *buf, uint8_t len);
+static void Print_HLW_Summary(const HLW8032_Data_t *h);
+static void Print_HLW_Dump(const HLW8032_Data_t *h);
+static void Toggle_HLW_Parity(void);
 static void Print_TempReading(const NTA8A01_Reading_t *rd, bool verbose_hex);
 static void Print_Help(void);
 static void Run_SelfTest(void);
@@ -176,6 +181,103 @@ static void Print_Hex(const uint8_t *buf, uint8_t len)
   }
 }
 
+static void Print_HLW_Summary(const HLW8032_Data_t *h)
+{
+  if (!h->valid)
+  {
+    UART2_Printf("HLW=NO_DATA(rx=%lu uerr=%lu ferr=%lu %s)",
+                 (unsigned long)h->rx_byte_cnt,
+                 (unsigned long)h->uart_err_cnt,
+                 (unsigned long)h->frame_err_cnt,
+                 g_hlw_use_8e1 ? "8E1" : "8N1");
+    return;
+  }
+
+  if (h->cal_invalid)
+  {
+    UART2_Printf("HLW=CAL_ERR(st=0x%02X)", h->state_reg);
+    return;
+  }
+
+  UART2_Printf("V=%lu.%02luV I=%lu.%03luA P=%lu.%01luW PF=%u.%02u (ok=%lu err=%lu)",
+               (unsigned long)(h->voltage_x100 / 100U),
+               (unsigned long)(h->voltage_x100 % 100U),
+               (unsigned long)(h->current_mA / 1000U),
+               (unsigned long)(h->current_mA % 1000U),
+               (unsigned long)(h->power_x10 / 10U),
+               (unsigned long)(h->power_x10 % 10U),
+               (unsigned int)(h->pf_x100 / 100U),
+               (unsigned int)(h->pf_x100 % 100U),
+               (unsigned long)h->frame_ok_cnt,
+               (unsigned long)(h->frame_err_cnt + h->uart_err_cnt));
+}
+
+static void Print_HLW_Dump(const HLW8032_Data_t *h)
+{
+  UART2_Printf("\r\n--- [HLW8032 DUMP | %s | Shunt=%s] ---\r\n",
+               g_hlw_use_8e1 ? "4800 8E1" : "4800 8N1",
+               (HLW8032_GetShuntCoeff() == HLW8032_SHUNT_R002_MA) ? "R002(2mR,0.5)" : "R001(1mR,1.0)");
+  UART2_Printf("  Stats: rx_bytes=%lu ok=%lu frame_err=%lu uart_err=%lu\r\n",
+               (unsigned long)h->rx_byte_cnt,
+               (unsigned long)h->frame_ok_cnt,
+               (unsigned long)h->frame_err_cnt,
+               (unsigned long)h->uart_err_cnt);
+  UART2_Printf("  RecentRaw(%u): ", h->recent_raw_len);
+  Print_Hex(h->recent_raw, h->recent_raw_len);
+  UART2_Printf("\r\n");
+
+  if (h->frame_ok_cnt > 0U)
+  {
+    UART2_Printf("  LastFrame(24): ");
+    Print_Hex(h->last_frame, HLW8032_FRAME_LEN);
+    UART2_Printf("\r\n");
+    UART2_Printf("  State=0x%02X Check=0x%02X DataUpd=0x%02X PF_cnt=%u\r\n",
+                 h->state_reg, h->check_reg, h->data_upd_reg, (unsigned int)h->pf_cnt);
+    UART2_Printf("  V_param=%lu V_reg=%lu | I_param=%lu I_reg=%lu | P_param=%lu P_reg=%lu\r\n",
+                 (unsigned long)h->v_param, (unsigned long)h->v_reg,
+                 (unsigned long)h->i_param, (unsigned long)h->i_reg,
+                 (unsigned long)h->p_param, (unsigned long)h->p_reg);
+    UART2_Printf("  Parsed: ");
+    Print_HLW_Summary(h);
+    UART2_Printf("\r\n");
+  }
+  else
+  {
+    UART2_Printf("  [HINT] If rx_bytes==0: check HLW8032 5V/GND and TX->PA10.\r\n");
+    UART2_Printf("  [HINT] If rx_bytes>0 but ok==0: send 'p' to toggle 8E1 <-> 8N1.\r\n");
+  }
+  UART2_Printf("----------------------------------------------\r\n");
+}
+
+static void Toggle_HLW_Parity(void)
+{
+  g_hlw_use_8e1 = !g_hlw_use_8e1;
+
+  (void)HAL_UART_AbortReceive_IT(&huart1);
+  (void)HAL_UART_DeInit(&huart1);
+
+  huart1.Init.BaudRate = 4800;
+  if (g_hlw_use_8e1)
+  {
+    huart1.Init.WordLength = UART_WORDLENGTH_9B;
+    huart1.Init.Parity     = UART_PARITY_EVEN;
+  }
+  else
+  {
+    huart1.Init.WordLength = UART_WORDLENGTH_8B;
+    huart1.Init.Parity     = UART_PARITY_NONE;
+  }
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Mode     = UART_MODE_TX_RX;
+
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    UART2_Printf("[ERR] USART1 re-init failed!\r\n");
+  }
+  HLW8032_Reset();
+  UART2_Printf("[CMD] USART1 (HLW8032) switched to 4800 %s\r\n", g_hlw_use_8e1 ? "8E1" : "8N1");
+}
+
 static void Print_TempReading(const NTA8A01_Reading_t *rd, bool verbose_hex)
 {
   if (verbose_hex)
@@ -202,24 +304,28 @@ static void Print_TempReading(const NTA8A01_Reading_t *rd, bool verbose_hex)
 
 static void Print_Help(void)
 {
-  UART2_Printf("\r\n================================================\r\n");
-  UART2_Printf("  OutletGuard V3.0 Hardware Bring-Up Test\r\n");
-  UART2_Printf("  Pins: PB0=BEEP(Lo) PB1=K1 PB2=K2\r\n");
-  UART2_Printf("        PB3=LED_G PB4=LED_Y PB5=LED_R\r\n");
-  UART2_Printf("        PB10/PB11=USART3(NTA8A01 9600 8N1)\r\n");
-  UART2_Printf("        PA0=KEY_K1(Auto-Test) PC13=BoardLED\r\n");
-  UART2_Printf("------------------------------------------------\r\n");
-  UART2_Printf("  Commands (send single char, no Enter needed):\r\n");
-  UART2_Printf("    a : Run full self-test (LED->Beep->K1->K2->Temp)\r\n");
-  UART2_Printf("    1 : Toggle Relay K1 (PB1)\r\n");
-  UART2_Printf("    2 : Toggle Relay K2 (PB2)\r\n");
-  UART2_Printf("    0 : All OFF (K1/K2/Beep OFF, LED auto mode)\r\n");
-  UART2_Printf("    b : Buzzer short beep (150 ms)\r\n");
-  UART2_Printf("    m : Toggle Buzzer continuous ON/OFF\r\n");
-  UART2_Printf("    g / y / r : Toggle Green / Yellow / Red LED\r\n");
+  UART2_Printf("\r\n====================================================\r\n");
+  UART2_Printf("  OutletGuard V3.0 Meter & Hardware Test Firmware\r\n");
+  UART2_Printf("  USART1: PA10<-HLW8032 TX (4800 %s, %s)\r\n",
+               g_hlw_use_8e1 ? "8E1" : "8N1",
+               (HLW8032_GetShuntCoeff() == HLW8032_SHUNT_R002_MA) ? "R002=2mR" : "R001=1mR");
+  UART2_Printf("  USART3: PB10/PB11 (NTA8A01 9600 8N1)\r\n");
+  UART2_Printf("  GPIO:   PB0=BEEP(Lo) PB1=K1 PB2=K2 PB3/4/5=G/Y/R\r\n");
+  UART2_Printf("  NOTE:   K1 & K2 stay OFF on boot for 220V safety!\r\n");
+  UART2_Printf("----------------------------------------------------\r\n");
+  UART2_Printf("  Commands (single char, no Enter needed):\r\n");
+  UART2_Printf("    d : Dump HLW8032 raw 24B HEX & register values\r\n");
+  UART2_Printf("    p : Toggle HLW8032 UART parity (8E1 <-> 8N1)\r\n");
+  UART2_Printf("    s : Toggle shunt coeff (R002 2mR <-> R001 1mR)\r\n");
   UART2_Printf("    t : Read NTA8A01 once with raw HEX dump\r\n");
+  UART2_Printf("    1 : Toggle Relay K1 (PB1, probe branch)\r\n");
+  UART2_Printf("    2 : Toggle Relay K2 (PB2, load socket)\r\n");
+  UART2_Printf("    0 : ALL OFF (K1/K2/Beep OFF, LED auto mode)\r\n");
+  UART2_Printf("    b / m : Buzzer short beep / toggle ON-OFF\r\n");
+  UART2_Printf("    g / y / r : Toggle Green / Yellow / Red LED\r\n");
+  UART2_Printf("    a : Run full self-test (caution: pulses K1 & K2!)\r\n");
   UART2_Printf("    h : Show this help\r\n");
-  UART2_Printf("================================================\r\n");
+  UART2_Printf("====================================================\r\n");
 }
 
 static void Run_SelfTest(void)
@@ -360,6 +466,29 @@ static void Handle_SerialCommand(uint8_t ch)
       UART2_Printf("[CMD] Manual LED -> G:%d Y:%d R:%d\r\n", g_led_g, g_led_y, g_led_r);
       break;
 
+    case 'd':
+    {
+      HLW8032_Data_t h;
+      HLW8032_GetData(&h);
+      Print_HLW_Dump(&h);
+      break;
+    }
+
+    case 'p':
+      Toggle_HLW_Parity();
+      break;
+
+    case 's':
+    {
+      uint32_t next = (HLW8032_GetShuntCoeff() == HLW8032_SHUNT_R002_MA)
+                        ? HLW8032_SHUNT_R001_MA
+                        : HLW8032_SHUNT_R002_MA;
+      HLW8032_SetShuntCoeff(next);
+      UART2_Printf("[CMD] Shunt coeff -> %s\r\n",
+                   (next == HLW8032_SHUNT_R002_MA) ? "R002 (2mR, coeff=0.5)" : "R001 (1mR, coeff=1.0)");
+      break;
+    }
+
     case 't':
     {
       NTA8A01_Reading_t rd;
@@ -417,15 +546,17 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* Turn off on-board PC13 LED (Active-LOW) initially */
   HAL_GPIO_WritePin(BOARD_LED_PORT, BOARD_LED_PIN, GPIO_PIN_SET);
-  /* Ensure safe default outputs */
+  /* Ensure safe default outputs (K1 & K2 OFF on boot!) */
   Set_RelayK1(false);
   Set_RelayK2(false);
   Set_Buzzer(false);
   Set_LEDs(false, false, false);
 
-  HAL_Delay(200U); /* Wait for peripherals & NTA8A01 power-up */
+  /* Start interrupt-driven HLW8032 capture on USART1 (default R002 = 2 mOhm) */
+  HLW8032_Init(&huart1, HLW8032_SHUNT_R002_MA);
+
+  HAL_Delay(150U);
   Print_Help();
-  Run_SelfTest();
 
   uint32_t last_poll_tick = HAL_GetTick();
   uint32_t poll_cnt = 0U;
@@ -437,6 +568,9 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    /* 0. Parse incoming HLW8032 frames from ring buffer */
+    HLW8032_Process();
+
     /* 1. Non-blocking USART2 command check */
     if (__HAL_UART_GET_FLAG(&huart2, UART_FLAG_ORE) != RESET)
     {
@@ -448,7 +582,7 @@ int main(void)
       Handle_SerialCommand(cmd);
     }
 
-    /* 2. On-board Key K1 (PA0, Active-LOW) triggers full self-test */
+    /* 2. On-board Key K1 (PA0, Active-LOW) dumps HLW8032 frame safely (no relay pulse) */
     if (HAL_GPIO_ReadPin(BOARD_KEY_PORT, BOARD_KEY_PIN) == GPIO_PIN_RESET)
     {
       if (!key_latched)
@@ -457,8 +591,10 @@ int main(void)
         if (HAL_GPIO_ReadPin(BOARD_KEY_PORT, BOARD_KEY_PIN) == GPIO_PIN_RESET)
         {
           key_latched = true;
-          UART2_Printf("[KEY] PA0 pressed -> re-running self-test\r\n");
-          Run_SelfTest();
+          HLW8032_Data_t h;
+          HLW8032_GetData(&h);
+          UART2_Printf("[KEY] PA0 pressed -> HLW8032 dump:\r\n");
+          Print_HLW_Dump(&h);
         }
       }
     }
@@ -467,7 +603,7 @@ int main(void)
       key_latched = false;
     }
 
-    /* 3. Periodic 1 Hz NTA8A01 polling & heartbeat */
+    /* 3. Periodic 1 Hz status printout (HLW8032 + NTA8A01) & heartbeat */
     uint32_t now = HAL_GetTick();
     if ((now - last_poll_tick) >= TEMP_POLL_MS)
     {
@@ -476,40 +612,42 @@ int main(void)
 
       HAL_GPIO_TogglePin(BOARD_LED_PORT, BOARD_LED_PIN);
 
+      HLW8032_Data_t hlw;
+      HLW8032_GetData(&hlw);
+
       NTA8A01_Reading_t rd;
-      NTA8A01_ReadTemp(&huart3, NTA8A01_DEFAULT_ADDR, 200U, &rd);
+      NTA8A01_ReadTemp(&huart3, NTA8A01_DEFAULT_ADDR, 150U, &rd);
 
       if (!g_manual_led_mode)
       {
-        if (rd.status != NTA8A01_OK)
+        if ((rd.status == NTA8A01_OK) && (rd.temp_x10 >= TEMP_ALARM_X10))
         {
           red_blink = !red_blink;
           Set_LEDs(false, false, red_blink);
         }
-        else if (rd.temp_x10 >= TEMP_ALARM_X10)
+        else if (!hlw.valid || hlw.cal_invalid)
         {
           red_blink = !red_blink;
           Set_LEDs(false, false, red_blink);
         }
-        else if (rd.temp_x10 >= TEMP_WARN_X10)
+        else if ((rd.status == NTA8A01_OK) && (rd.temp_x10 >= TEMP_WARN_X10))
         {
           Set_LEDs(false, true, false);
         }
         else
         {
+          /* HLW8032 OK: Green steady (even if NTA8A01 not attached during meter test) */
           Set_LEDs(true, false, false);
         }
       }
 
       UART2_Printf("[%4lus] ", (unsigned long)poll_cnt);
+      Print_HLW_Summary(&hlw);
+      UART2_Printf(" | ");
       Print_TempReading(&rd, false);
-      UART2_Printf(" | K1=%s K2=%s | LED(G/Y/R)=%d/%d/%d | BEEP=%s\r\n",
+      UART2_Printf(" | K1=%s K2=%s\r\n",
                    g_k1_on ? "ON" : "OFF",
-                   g_k2_on ? "ON" : "OFF",
-                   g_led_g ? 1 : 0,
-                   g_led_y ? 1 : 0,
-                   g_led_r ? 1 : 0,
-                   g_beep_on ? "ON" : "OFF");
+                   g_k2_on ? "ON" : "OFF");
     }
     /* USER CODE END WHILE */
 
@@ -769,7 +907,15 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  HLW8032_OnRxCplt(huart);
+}
 
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  HLW8032_OnError(huart);
+}
 /* USER CODE END 4 */
 
 /**
