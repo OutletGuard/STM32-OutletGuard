@@ -37,19 +37,6 @@
             "problemMatcher": [
                 "$gcc"
             ]
-        },
-        {
-            "label": "DAP: Flash OutletGuard (OpenOCD)",
-            "type": "process",
-            "command": "openocd",
-            "args": [
-                "-f",
-                "openocd_dap.cfg",
-                "-c",
-                "program build/Debug/OutletGuard.elf verify reset exit"
-            ],
-            "dependsOn": "CMake: Build Debug",
-            "problemMatcher": []
         }
     ]
 }
