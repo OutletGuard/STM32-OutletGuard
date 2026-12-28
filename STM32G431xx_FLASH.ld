@@ -56,8 +56,15 @@ ENTRY(Reset_Handler)
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 32K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 128K
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 116K
+OG_SETTINGS (r) : ORIGIN = 0x0801D000, LENGTH = 4K
+OG_LOG (r)      : ORIGIN = 0x0801E000, LENGTH = 8K
 }
+
+__og_settings_start__ = ORIGIN(OG_SETTINGS);
+__og_settings_end__ = ORIGIN(OG_SETTINGS) + LENGTH(OG_SETTINGS);
+__og_log_start__ = ORIGIN(OG_LOG);
+__og_log_end__ = ORIGIN(OG_LOG) + LENGTH(OG_LOG);
 
 /* Highest address of the user mode stack */
 _estack = ORIGIN(RAM) + LENGTH(RAM);    /* end of RAM */

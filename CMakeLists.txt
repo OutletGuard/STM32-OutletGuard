@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/nta8a01.c
     Core/Src/hlw8032.c
+    Core/Src/og_host.c
 )
 
 # Add include paths
