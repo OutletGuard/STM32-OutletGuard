@@ -126,8 +126,46 @@ void HLW8032_OnError(UART_HandleTypeDef *huart)
   Rearm_RxIT();
 }
 
+static bool HasVoltageAndCurrent(const HLW8032_Data_t *meter)
+{
+  return meter->valid && !meter->cal_invalid && !meter->v_overflow && !meter->i_overflow &&
+         !meter->p_overflow && (meter->data_upd_reg & 0x60U) == 0x60U &&
+         meter->v_reg != 0U && meter->i_reg != 0U && meter->current_mA != 0U;
+}
+
+bool HLW8032_IsLightLoad(const HLW8032_Data_t *meter)
+{
+  /* V_x100 * mA = VA * 100000. */
+  return HasVoltageAndCurrent(meter) &&
+         (uint64_t)meter->voltage_x100 * meter->current_mA <= HLW8032_LIGHT_VA * 100000ULL;
+}
+
+bool HLW8032_PowerFresh(const HLW8032_Data_t *meter, uint32_t now)
+{
+  uint32_t limit = HLW8032_POWER_TIMEOUT_MS;
+  if (meter->power_x10 <= HLW8032_LIGHT_VA * 10U && HLW8032_IsLightLoad(meter)) {
+    limit = HLW8032_LIGHT_POWER_TIMEOUT_MS;
+  }
+  return meter->power_valid && !meter->power_pending && (now - meter->last_power_tick) <= limit;
+}
+
+bool HLW8032_PowerPending(const HLW8032_Data_t *meter, uint32_t now)
+{
+  return meter->power_pending && meter->power_valid && HasVoltageAndCurrent(meter) &&
+         (now - meter->last_rx_tick) <= HLW8032_TIMEOUT_MS &&
+         (now - meter->load_step_tick) <= HLW8032_LOAD_STEP_MS;
+}
+
 static void Parse_Frame(const uint8_t f[HLW8032_FRAME_LEN])
 {
+  uint32_t now = HAL_GetTick();
+  if (now - s_data.last_rx_tick > HLW8032_TIMEOUT_MS) {
+    s_data.power_valid = false;
+    s_data.power_pending = false;
+  }
+  const bool had_vi = HasVoltageAndCurrent(&s_data);
+  const bool was_light = HLW8032_IsLightLoad(&s_data);
+  const bool had_fresh_power = HLW8032_PowerFresh(&s_data, now);
   memcpy(s_data.last_frame, f, HLW8032_FRAME_LEN);
 
   s_data.state_reg    = f[0];
@@ -142,13 +180,15 @@ static void Parse_Frame(const uint8_t f[HLW8032_FRAME_LEN])
   s_data.pf_cnt       = ((uint16_t)f[21] << 8U) | (uint16_t)f[22];
 
   s_data.frame_ok_cnt++;
-  s_data.last_rx_tick = HAL_GetTick();
+  s_data.last_rx_tick = now;
   s_data.valid = true;
 
   bool is_fx = ((f[0] & 0xF0U) == 0xF0U);
   s_data.cal_invalid = (f[0] == 0xAAU) || (is_fx && ((f[0] & 0x01U) != 0U));
   if (s_data.cal_invalid)
   {
+    s_data.power_valid = false;
+    s_data.power_pending = false;
     return;
   }
 
@@ -177,15 +217,36 @@ static void Parse_Frame(const uint8_t f[HLW8032_FRAME_LEN])
   }
 
   /* Active Power: P_x10 = (P_param * 188 * shunt_coeff_mA) / (P_reg * 10000) */
-  if (s_data.p_overflow || s_data.i_overflow)
+  if (s_data.p_overflow || s_data.i_overflow || s_data.v_overflow ||
+      ((s_data.data_upd_reg & 0x10U) != 0U && s_data.p_reg == 0U))
   {
+    s_data.power_valid = false;
+    s_data.power_pending = false;
     s_data.power_x10 = 0U;
   }
-  else if (((s_data.data_upd_reg & 0x10U) != 0U) && (s_data.p_reg > 0U))
+  else if ((s_data.data_upd_reg & 0x10U) != 0U)
   {
     uint64_t num = (uint64_t)s_data.p_param * (uint64_t)HLW8032_VOLT_COEFF_X100 * (uint64_t)s_shunt_coeff_mA;
     uint64_t den = (uint64_t)s_data.p_reg * 10000ULL;
     s_data.power_x10 = (uint32_t)(num / den);
+    s_data.last_power_tick = now;
+    s_data.power_valid = true;
+    s_data.power_pending = false;
+  }
+  else if (had_fresh_power && had_vi && HasVoltageAndCurrent(&s_data) &&
+           was_light != HLW8032_IsLightLoad(&s_data))
+  {
+    /* V/I may lead P. Start once, without backdating or refreshing the power sample.
+       PowerFresh stays false while pending, so chatter cannot restart the timer. */
+    s_data.load_step_tick = now;
+    s_data.power_pending = true;
+  }
+  else if (!HLW8032_PowerPending(&s_data, now) &&
+           (!had_fresh_power || !HLW8032_PowerFresh(&s_data, now)))
+  {
+    /* A later drop in load must not revive an expired reading. */
+    s_data.power_valid = false;
+    s_data.power_pending = false;
   }
 
   /* Apparent Power S_x10 = (V_x100 * I_mA) / 10000 */

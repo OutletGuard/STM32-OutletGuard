@@ -10,15 +10,21 @@
 #define OG_RX_RING_SIZE         256U
 #define OG_TX_QUEUE_DEPTH       12U
 #define OG_TX_FRAME_MAX         256U
-#define OG_PROBE_MAX_MS         800U
-#define OG_PROBE_MIN_OFF_MS     60000U
+#define OG_MANUAL_K1_MAX_MS     800U
+#define OG_PROBE_MAX_MS         5000U
+#define OG_PROBE_SAMPLES        4U
+#define OG_PROBE_MIN_OFF_MS     10000U
 #define OG_TEMP_POLL_MS         1000U
 #define OG_TELEMETRY_MS         1000U
 #define OG_METER_BOOT_TIMEOUT   10000U
-#define OG_PROBE_SETTLE_MS      250U
-#define OG_MEASURE_PRE_TIMEOUT  3000U
-#define OG_MEASURE_MAX_SPAN_MS  6000U
-#define OG_PROBE_R_MOHM         50000U
+#define OG_PROBE_SETTLE_MS      2000U
+#define OG_MEASURE_PRE_TIMEOUT  HLW8032_POWER_TIMEOUT_MS
+#define OG_LIGHT_BASELINE_MS    HLW8032_LIGHT_POWER_TIMEOUT_MS
+#define OG_BASELINE_WINDOW_MS   1000U
+#define OG_PROBE_R_MOHM         1000000U  /* Single 1 kOhm resistor in the K1 branch */
+#define OG_R_TRIP_MOHM          10000U
+#define OG_DELTA_TRIP_MOHM      10000U
+_Static_assert(OG_PROBE_SETTLE_MS < OG_PROBE_MAX_MS, "Missing probe sample window");
 #define OG_LOG_RECORD_SIZE      40U
 #define OG_LOG_MAGIC            0x314C474FU
 #define OG_LOG_COMMIT           0xA55AU
@@ -121,6 +127,7 @@ typedef struct {
   uint32_t last_frame_count;
   uint32_t pre_count;
   uint32_t probe_count;
+  uint32_t pre_power_count;
   uint64_t pre_v_sum;
   uint64_t pre_i_sum;
   uint64_t pre_p_sum;
@@ -128,7 +135,7 @@ typedef struct {
   uint64_t probe_i_sum;
   uint64_t probe_p_sum;
   uint32_t probe_started_ms;
-  uint32_t last_probe_ms;
+  uint32_t pre_window_ms;
   uint32_t v_min;
   uint32_t v_max;
   uint32_t p_min;
@@ -138,6 +145,9 @@ typedef struct {
   uint32_t pre_p_x10;
   uint32_t result_r_mohm;
   uint16_t error;
+  bool light_baseline;
+  bool previous_r_trip;
+  bool result_valid;  /* A completed measurement can legitimately return zero. */
 } OG_Measurement;
 
 static UART_HandleTypeDef *s_console_uart;
@@ -264,12 +274,26 @@ static void OG_Event(uint16_t code, const char *name, const char *detail)
   }
 }
 
-static bool OG_MeterHealthy(const HLW8032_Data_t *meter, uint32_t now)
+static const char *OG_MeterError(const HLW8032_Data_t *meter, uint32_t now)
 {
-  return meter->valid && !meter->cal_invalid && meter->voltage_x100 >= 8000U &&
-         meter->voltage_x100 <= 28000U && !meter->p_overflow &&
-         (meter->data_upd_reg & 0x50U) == 0x50U &&
-         (now - meter->last_rx_tick) <= HLW8032_TIMEOUT_MS;
+  if (!meter->valid || now - meter->last_rx_tick > HLW8032_TIMEOUT_MS) return "NO_FRAME";
+  if (meter->cal_invalid) return "CAL_INVALID";
+  if ((meter->data_upd_reg & 0x40U) == 0U || meter->v_reg == 0U || meter->v_overflow ||
+      meter->voltage_x100 < 8000U || meter->voltage_x100 > 28000U) return "V_INVALID";
+  if (meter->p_overflow || meter->i_overflow ||
+      ((meter->data_upd_reg & 0x10U) && meter->p_reg == 0U)) return "P_INVALID";
+  if (!HLW8032_PowerFresh(meter, now) && !HLW8032_PowerPending(meter, now)) return "P_STALE";
+  /* Never rely on held power if fresh apparent power could reach the trip limit. */
+  if ((meter->data_upd_reg & 0x10U) == 0U && s_config.power_trip_w > 0U &&
+      ((meter->data_upd_reg & 0x20U) == 0U || meter->i_reg == 0U ||
+       meter->apparent_x10 >= (uint32_t)s_config.power_trip_w * 10U)) return "P_UNCERTAIN";
+  return NULL;
+}
+
+/* The transition window may sustain an existing output, never authorize a new one. */
+static bool OG_MeterReady(const HLW8032_Data_t *meter, uint32_t now)
+{
+  return !meter->power_pending && OG_MeterError(meter, now) == NULL;
 }
 
 static bool OG_IsHex(char c)
@@ -466,7 +490,9 @@ static void OG_ConfigFromRecord(const OG_SettingsRecord *record)
   s_config.temp_trip_x10 = record->temp_trip_x10;
   s_config.baseline_r_mohm = record->baseline_r_mohm;
   s_config.delta_warn_mohm = record->delta_warn_mohm;
-  s_config.delta_trip_mohm = record->delta_trip_mohm;
+  /* Legacy records contain the former 800 mOhm limit. Keep the record layout,
+     baseline and persisted latch, but use the firmware's current trip policy. */
+  s_config.delta_trip_mohm = OG_DELTA_TRIP_MOHM;
 }
 
 static void OG_LoadSettings(void)
@@ -634,6 +660,15 @@ static void OG_LogTick(void)
   else if (s_log_full) s_log_pending_tail++;
 }
 
+static bool OG_ResistanceTrip(void)
+{
+  const uint32_t r = s_measure.result_r_mohm;
+  const uint32_t base = s_config.baseline_r_mohm;
+  return s_measure.previous_r_trip || r >= OG_R_TRIP_MOHM ||
+         (base > 0U && r > base && s_config.delta_trip_mohm > 0U &&
+          r - base >= s_config.delta_trip_mohm);
+}
+
 static void OG_SendStatus(uint16_t seq)
 {
   const char *boot = (s_boot_state == OG_BOOT_SELF_TEST) ? "SELF_TEST" :
@@ -641,13 +676,13 @@ static void OG_SendStatus(uint16_t seq)
                      (s_boot_state == OG_BOOT_READY) ? "READY" : "DEGRADED";
   const char *health = "UNKNOWN";
   const char *op = "IDLE";
-  bool meter_ok = OG_MeterHealthy(&s_hlw, HAL_GetTick());
-  bool impedance_valid = s_measure.result_r_mohm > 0U && s_config.baseline_r_mohm > 0U;
+  bool meter_ok = OG_MeterError(&s_hlw, HAL_GetTick()) == NULL;
+  bool impedance_valid = s_measure.result_valid;
   bool temp_warning = s_temp_valid && s_config.temp_warn_x10 > 0U &&
                       s_temp_reading.temp_x10 >= (int16_t)s_config.temp_warn_x10;
   bool temp_trip = s_temp_valid && s_config.temp_trip_x10 > 0U &&
                    s_temp_reading.temp_x10 >= (int16_t)s_config.temp_trip_x10;
-  bool high_load = meter_ok && s_config.power_warn_w > 0U &&
+  bool high_load = meter_ok && !s_hlw.power_pending && s_config.power_warn_w > 0U &&
                    s_hlw.power_x10 >= (uint32_t)s_config.power_warn_w * 10U;
   uint32_t delta_r_mohm = 0U;
   uint8_t health_level = 0U;
@@ -660,11 +695,11 @@ static void OG_SendStatus(uint16_t seq)
   else boot_pct = 95U;
   /* Resistance sets the health grade. Temperature only corroborates or escalates it. */
   if (impedance_valid) {
-    delta_r_mohm = s_measure.result_r_mohm > s_config.baseline_r_mohm ?
+    delta_r_mohm = s_config.baseline_r_mohm > 0U && s_measure.result_r_mohm > s_config.baseline_r_mohm ?
                    s_measure.result_r_mohm - s_config.baseline_r_mohm : 0U;
-    if (s_config.delta_trip_mohm > 0U && delta_r_mohm >= s_config.delta_trip_mohm) health_level = 2U;
+    if (OG_ResistanceTrip()) health_level = 2U;
     else if (s_config.delta_warn_mohm > 0U && delta_r_mohm >= s_config.delta_warn_mohm) health_level = 1U;
-    bool low_load = meter_ok && s_config.power_warn_w > 0U &&
+    bool low_load = meter_ok && !s_hlw.power_pending && s_config.power_warn_w > 0U &&
                     s_hlw.power_x10 < (uint32_t)s_config.power_warn_w * 10U;
     if (health_level == 1U && temp_warning && low_load) health_level = 2U;
     health = (health_level >= 2U) ? "DANGER" : (health_level == 1U) ? "WARNING" : "NORMAL";
@@ -696,16 +731,19 @@ static void OG_SendStatus(uint16_t seq)
 static void OG_SendTelemetry(uint16_t seq)
 {
   char fields[OG_TX_FRAME_MAX];
-  bool meter_ok = OG_MeterHealthy(&s_hlw, HAL_GetTick());
+  uint32_t now = HAL_GetTick();
+  const char *error = OG_MeterError(&s_hlw, now);
+  bool meter_ok = error == NULL;
   (void)snprintf(fields, sizeof(fields),
-                 "VALID=%u,METER_OK=%u,TEMP_OK=%u,METER_ERR=%s,TEMP_ERR=%s,V_X100=%lu,I_MA=%lu,P_X10=%lu,PF_X100=%u,T_X10=%d,METER_AGE_MS=%lu,K1=%u,K2=%u,UTC=%lu",
-                 meter_ok ? 1U : 0U, meter_ok ? 1U : 0U, s_temp_valid ? 1U : 0U,
-                 meter_ok ? "NONE" : (s_hlw.cal_invalid ? "CAL_INVALID" : (s_hlw.valid ? "STALE" : "NO_FRAME")),
+                 "VALID=%u,METER_OK=%u,TEMP_OK=%u,METER_ERR=%s,TEMP_ERR=%s,V_X100=%lu,I_MA=%lu,P_X10=%lu,PF_X100=%u,T_X10=%d,METER_AGE_MS=%lu,P_AGE_MS=%lu,K1=%u,K2=%u,UTC=%lu",
+                 meter_ok && !s_hlw.power_pending ? 1U : 0U, meter_ok ? 1U : 0U, s_temp_valid ? 1U : 0U,
+                 error != NULL ? error : (s_hlw.power_pending ? "P_WAIT" : "NONE"),
                  s_temp_valid ? "NONE" : NTA8A01_StatusStr(s_temp_reading.status),
                  (unsigned long)s_hlw.voltage_x100, (unsigned long)s_hlw.current_mA,
                  (unsigned long)s_hlw.power_x10, (unsigned)s_hlw.pf_x100,
                  s_temp_valid ? (int)s_temp_reading.temp_x10 : (int)INT16_MIN,
-                 meter_ok ? (unsigned long)(HAL_GetTick() - s_hlw.last_rx_tick) : 0xFFFFFFFFUL,
+                 s_hlw.valid ? (unsigned long)(now - s_hlw.last_rx_tick) : 0xFFFFFFFFUL,
+                 s_hlw.power_valid ? (unsigned long)(now - s_hlw.last_power_tick) : 0xFFFFFFFFUL,
                  s_k1_on ? 1U : 0U, s_k2_on ? 1U : 0U,
                  (unsigned long)OG_UtcNow(HAL_GetTick()));
   OG_Send(seq, "TELEMETRY", fields);
@@ -733,60 +771,84 @@ static bool OG_ProbeWouldExceedPowerTrip(void)
   return total_x10 >= (uint64_t)s_config.power_trip_w * 10ULL;
 }
 
+static bool OG_LightBaseline(void)
+{
+  return HLW8032_IsLightLoad(&s_hlw) && s_hlw.power_x10 <= HLW8032_LIGHT_VA * 10U;
+}
+
 static void OG_MeasureReset(uint32_t now, uint16_t request_seq)
 {
+  /* Only a new valid result may supersede a previous high-resistance interlock. */
+  bool previous_r_trip = OG_ResistanceTrip();
   memset(&s_measure, 0, sizeof(s_measure));
+  s_measure.previous_r_trip = previous_r_trip;
   s_measure.id = ++s_measure_id;
   s_measure.request_seq = request_seq;
   s_measure.state = OG_MEAS_PRE_COLLECT;
+  s_measure.light_baseline = OG_LightBaseline();
   s_measure.started_ms = now;
   s_measure.last_frame_count = s_hlw.frame_ok_cnt;
-  s_measure.v_min = UINT32_MAX;
-  s_measure.p_min = UINT32_MAX;
-  OG_Event(20U, "MEASURE_STARTED", "WAIT_BASELINE");
+  OG_Event(20U, "MEASURE_STARTED", s_measure.light_baseline ? "LIGHT_BASELINE" : "WAIT_BASELINE");
 }
 
 static void OG_MeasureFail(uint16_t error, const char *name)
 {
-  if (s_k1_on) OG_SetRelayK1(false);
+  if (s_k1_on) {
+    OG_SetRelayK1(false);
+    s_probe_last_off_ms = HAL_GetTick();
+  }
   s_measure.error = error;
   s_measure.state = OG_MEAS_IDLE;
-  s_probe_last_off_ms = HAL_GetTick();
   char detail[48];
   (void)snprintf(detail, sizeof(detail), "ID=%lu", (unsigned long)s_measure.id);
-  char result[96];
-  (void)snprintf(result, sizeof(result), "ID=%lu,RESULT=ERROR,ERROR=%u,NAME=%s",
-                 (unsigned long)s_measure.id, (unsigned)error, name);
+  char result[OG_TX_FRAME_MAX];
+  (void)snprintf(result, sizeof(result),
+                 "ID=%lu,RESULT=ERROR,ERROR=%u,NAME=%s,N1=%lu,NP1=%lu,N2=%lu,V1_X100=%lu,V2_X100=%lu",
+                 (unsigned long)s_measure.id, (unsigned)error, name,
+                 (unsigned long)s_measure.pre_count, (unsigned long)s_measure.pre_power_count,
+                 (unsigned long)s_measure.probe_count, (unsigned long)s_measure.pre_v_x100,
+                 (unsigned long)(s_measure.probe_count ? s_measure.probe_v_sum / s_measure.probe_count : 0U));
   OG_Send(s_measure.request_seq, "MEASURE_RESULT", result);
   OG_Event(error, name, detail);
 }
 
-static void OG_MeasureComplete(void)
+static void OG_EvaluateProbeWindow(void)
 {
-  if (s_k1_on) OG_SetRelayK1(false);
+  OG_SetRelayK1(false);
   s_probe_last_off_ms = HAL_GetTick();
   uint32_t pre_v = (uint32_t)(s_measure.pre_v_sum / s_measure.pre_count);
   uint32_t pre_i = (uint32_t)(s_measure.pre_i_sum / s_measure.pre_count);
-  uint32_t pre_p = (uint32_t)(s_measure.pre_p_sum / s_measure.pre_count);
+  uint32_t pre_p = (uint32_t)(s_measure.pre_p_sum / s_measure.pre_power_count);
   uint32_t probe_v = (uint32_t)(s_measure.probe_v_sum / s_measure.probe_count);
   uint32_t probe_i = (uint32_t)(s_measure.probe_i_sum / s_measure.probe_count);
   uint32_t probe_p = (uint32_t)(s_measure.probe_p_sum / s_measure.probe_count);
   uint64_t pre_ip_ma = (pre_v > 0U) ? ((uint64_t)pre_p * 10000ULL / pre_v) : 0ULL;
   uint64_t probe_ip_ma = (probe_v > 0U) ? ((uint64_t)probe_p * 10000ULL / probe_v) : 0ULL;
-  if (probe_ip_ma <= pre_ip_ma + 100ULL || pre_v <= probe_v) {
+  if (probe_ip_ma <= pre_ip_ma + 100ULL) {
     OG_MeasureFail(31U, "MEASURE_BAD_STEP");
     return;
   }
-  uint64_t delta_i_ma = probe_ip_ma - pre_ip_ma;
-  uint64_t delta_v_x100 = pre_v - probe_v;
-  uint64_t resistance_mohm = delta_v_x100 * 10000ULL / delta_i_ma;
-  uint32_t expected_dp_x10 = OG_ExpectedProbePowerX10(pre_v);
+  uint32_t expected_dp_x10 = OG_ExpectedProbePowerX10(probe_v);
   uint32_t measured_dp_x10 = (probe_p > pre_p) ? (probe_p - pre_p) : 0U;
   if (expected_dp_x10 == 0U || measured_dp_x10 < (expected_dp_x10 * 70U) / 100U ||
       measured_dp_x10 > (expected_dp_x10 * 130U) / 100U) {
     OG_MeasureFail(39U, "MEASURE_POWER_STEP_INVALID");
     return;
   }
+  /* Clamp before unsigned subtraction. A supply rise can mask a real drop,
+     so preserve both voltages and identify this method in the result. */
+  const bool clamp_zero = probe_v >= pre_v;
+  if (!clamp_zero && s_measure.v_max >= pre_v) {
+    OG_MeasureFail(31U, "MEASURE_UNSTABLE_DROP");
+    return;
+  }
+  uint64_t delta_i_ma = probe_ip_ma - pre_ip_ma;
+  uint64_t delta_v_x100 = clamp_zero ? 0U : pre_v - probe_v;
+  /* With the external branch open, the known resistor gives the probe current.
+     Still require a plausible measured power step in both modes. */
+  bool probe_only = !s_k2_on && s_measure.light_baseline;
+  uint64_t resistance_mohm = probe_only ? delta_v_x100 * OG_PROBE_R_MOHM / probe_v :
+                                         delta_v_x100 * 10000ULL / delta_i_ma;
   if (resistance_mohm > 2000000ULL) {
     OG_MeasureFail(32U, "MEASURE_OUT_OF_RANGE");
     return;
@@ -795,28 +857,142 @@ static void OG_MeasureComplete(void)
   s_measure.pre_i_mA = pre_i;
   s_measure.pre_p_x10 = pre_p;
   s_measure.result_r_mohm = (uint32_t)resistance_mohm;
+  s_measure.result_valid = true;
+  s_measure.previous_r_trip = false;
   s_valid_measure_seq++;
   s_measure.state = OG_MEAS_IDLE;
-  if (s_config.baseline_r_mohm == 0U) {
+  if (s_config.baseline_r_mohm == 0U && s_measure.result_r_mohm > 0U) {
     s_config.baseline_r_mohm = s_measure.result_r_mohm;
     if (OG_SaveSettings()) OG_Event(OG_LOG_CODE_CONFIG, "BASELINE_ESTABLISHED", "FIRST_VALID_MEASUREMENT");
     else OG_Event(OG_LOG_CODE_FAULT, "BASELINE_FLASH_SAVE_FAILED", "BASELINE_VOLATILE");
   }
   char fields[OG_TX_FRAME_MAX];
   (void)snprintf(fields, sizeof(fields),
-                 "ID=%lu,RESULT=OK,R_MOHM=%lu,BASE_R_MOHM=%lu,V1_X100=%lu,I1_MA=%lu,P1_X10=%lu,V2_X100=%lu,I2_MA=%lu,P2_X10=%lu,N1=%lu,N2=%lu",
+                 "ID=%lu,RESULT=OK,R_MOHM=%lu,BASE_R_MOHM=%lu,V1_X100=%lu,I1_MA=%lu,P1_X10=%lu,V2_X100=%lu,I2_MA=%lu,P2_X10=%lu,N1=%lu,N2=%lu,NP1=%lu,METHOD=%s",
                  (unsigned long)s_measure.id, (unsigned long)s_measure.result_r_mohm,
                  (unsigned long)s_config.baseline_r_mohm,
                  (unsigned long)pre_v, (unsigned long)pre_i, (unsigned long)pre_p,
                  (unsigned long)probe_v, (unsigned long)probe_i, (unsigned long)probe_p,
-                 (unsigned long)s_measure.pre_count, (unsigned long)s_measure.probe_count);
+                 (unsigned long)s_measure.pre_count, (unsigned long)s_measure.probe_count,
+                 (unsigned long)s_measure.pre_power_count, clamp_zero ? "CLAMP_ZERO" : (probe_only ? "RATIO" : "DELTA_I"));
   OG_Send(s_measure.request_seq, "MEASURE_RESULT", fields);
   OG_Event(OG_LOG_CODE_MEASURE, "MEASURE_COMPLETE", "OK");
 }
 
+static void OG_ResetBaselineSamples(void)
+{
+  s_measure.pre_count = 0U;
+  s_measure.pre_power_count = 0U;
+  s_measure.pre_v_sum = 0U;
+  s_measure.pre_i_sum = 0U;
+  s_measure.pre_p_sum = 0U;
+}
+
+static void OG_CollectBaseline(uint32_t now)
+{
+  const bool power_updated = (s_hlw.data_upd_reg & 0x10U) != 0U;
+  if (s_hlw.power_pending || s_measure.light_baseline != OG_LightBaseline()) {
+    OG_MeasureFail(37U, "BASELINE_LOAD_CHANGED");
+    return;
+  }
+  if ((s_hlw.data_upd_reg & 0x20U) == 0U || s_hlw.i_reg == 0U) {
+    OG_ResetBaselineSamples();
+    return;
+  }
+  if (s_measure.light_baseline && s_measure.pre_count &&
+      (now - s_measure.pre_window_ms > OG_BASELINE_WINDOW_MS ||
+       s_hlw.current_mA > s_measure.pre_i_mA + 5U || s_hlw.current_mA + 5U < s_measure.pre_i_mA)) {
+    OG_ResetBaselineSamples();
+  }
+  /* Light load may produce a single P update in many seconds. Anchor the V/I
+     window to that actual update and average each channel with its own count. */
+  if (!power_updated && (!s_measure.light_baseline || !s_measure.pre_count)) return;
+  if (!s_measure.pre_count) {
+    s_measure.pre_window_ms = now;
+    s_measure.pre_i_mA = s_hlw.current_mA;
+    s_measure.v_min = s_measure.v_max = s_hlw.voltage_x100;
+    s_measure.p_min = s_measure.p_max = s_hlw.power_x10;
+  }
+  if (s_hlw.voltage_x100 < s_measure.v_min) s_measure.v_min = s_hlw.voltage_x100;
+  if (s_hlw.voltage_x100 > s_measure.v_max) s_measure.v_max = s_hlw.voltage_x100;
+  s_measure.pre_v_sum += s_hlw.voltage_x100;
+  s_measure.pre_i_sum += s_hlw.current_mA;
+  s_measure.pre_count++;
+  if (power_updated) {
+    if (s_hlw.power_x10 < s_measure.p_min) s_measure.p_min = s_hlw.power_x10;
+    if (s_hlw.power_x10 > s_measure.p_max) s_measure.p_max = s_hlw.power_x10;
+    s_measure.pre_p_sum += s_hlw.power_x10;
+    s_measure.pre_power_count++;
+  }
+  if (s_measure.pre_count < 5U) return;
+  uint32_t mean_v = (uint32_t)(s_measure.pre_v_sum / s_measure.pre_count);
+  uint32_t mean_p = (uint32_t)(s_measure.pre_p_sum / s_measure.pre_power_count);
+  if (!OG_StableRange(s_measure.v_min, s_measure.v_max, mean_v, 1U, 100U) ||
+      !OG_StableRange(s_measure.p_min, s_measure.p_max, mean_p, 10U, s_measure.light_baseline ? 10U : 100U)) {
+    OG_ResetBaselineSamples();
+    return;
+  }
+  s_measure.pre_v_x100 = mean_v;
+  s_measure.pre_i_mA = (uint32_t)(s_measure.pre_i_sum / s_measure.pre_count);
+  s_measure.pre_p_x10 = mean_p;
+  /* Check again at the actual edge, after the possibly long baseline wait. */
+  if (s_probe_last_off_ms != 0U && now - s_probe_last_off_ms < OG_PROBE_MIN_OFF_MS) {
+    OG_MeasureFail(36U, "PROBE_COOLDOWN");
+    return;
+  }
+  if (OG_ProbeWouldExceedPowerTrip()) {
+    OG_MeasureFail(38U, "PROBE_POWER_INTERLOCK");
+    return;
+  }
+  if (s_temp_valid && s_config.temp_trip_x10 > 0U &&
+      s_temp_reading.temp_x10 >= (int16_t)s_config.temp_trip_x10) {
+    OG_MeasureFail(45U, "TEMP_TRIP_ABORT");
+    return;
+  }
+  s_measure.state = OG_MEAS_PROBE_SETTLE;
+  OG_SetRelayK1(true);
+  s_measure.probe_started_ms = HAL_GetTick();
+}
+
+static void OG_CollectProbe(void)
+{
+  typedef struct { uint32_t v, i, p; } ProbeSample;
+  /* probe_count is reset for each request. Never reuse a previous pulse. */
+  static ProbeSample window[OG_PROBE_SAMPLES];
+  if (s_measure.probe_count == OG_PROBE_SAMPLES) {
+    memmove(window, window + 1, sizeof(window) - sizeof(window[0]));
+  } else {
+    s_measure.probe_count++;
+  }
+  window[s_measure.probe_count - 1U] = (ProbeSample){
+    s_hlw.voltage_x100, s_hlw.current_mA, s_hlw.power_x10
+  };
+  s_measure.probe_v_sum = s_measure.probe_i_sum = s_measure.probe_p_sum = 0U;
+  s_measure.v_min = s_measure.v_max = window[0].v;
+  s_measure.p_min = s_measure.p_max = window[0].p;
+  for (uint32_t n = 0U; n < s_measure.probe_count; ++n) {
+    const ProbeSample sample = window[n];
+    s_measure.probe_v_sum += sample.v;
+    s_measure.probe_i_sum += sample.i;
+    s_measure.probe_p_sum += sample.p;
+    if (sample.v < s_measure.v_min) s_measure.v_min = sample.v;
+    if (sample.v > s_measure.v_max) s_measure.v_max = sample.v;
+    if (sample.p < s_measure.p_min) s_measure.p_min = sample.p;
+    if (sample.p > s_measure.p_max) s_measure.p_max = sample.p;
+  }
+  if (s_measure.probe_count < OG_PROBE_SAMPLES) return;
+  uint32_t mean_v = (uint32_t)(s_measure.probe_v_sum / OG_PROBE_SAMPLES);
+  uint32_t mean_p = (uint32_t)(s_measure.probe_p_sum / OG_PROBE_SAMPLES);
+  if (OG_StableRange(s_measure.v_min, s_measure.v_max, mean_v, 1U, 100U) &&
+      OG_StableRange(s_measure.p_min, s_measure.p_max, mean_p, 10U, 100U)) {
+    OG_EvaluateProbeWindow();
+  }
+}
+
 static void OG_MeasureTick(uint32_t now)
 {
-  if (s_k1_on && (now - s_measure.probe_started_ms >= OG_PROBE_MAX_MS)) {
+  const uint32_t limit_ms = s_measure.state == OG_MEAS_FINISH ? OG_MANUAL_K1_MAX_MS : OG_PROBE_MAX_MS;
+  if (s_k1_on && (now - s_measure.probe_started_ms >= limit_ms)) {
     OG_SetRelayK1(false);
     s_probe_last_off_ms = now;
     if (s_measure.state != OG_MEAS_PROBE_COLLECT) OG_MeasureFail(33U, "PROBE_TIMEOUT");
@@ -824,106 +1000,29 @@ static void OG_MeasureTick(uint32_t now)
     return;
   }
   if (s_measure.state == OG_MEAS_IDLE) return;
-  if (now - s_measure.started_ms > OG_MEASURE_MAX_SPAN_MS) {
-    OG_MeasureFail(34U, "MEASURE_TOTAL_TIMEOUT");
+  if (s_measure.state == OG_MEAS_PRE_COLLECT &&
+      now - s_measure.started_ms > (s_measure.light_baseline ? OG_LIGHT_BASELINE_MS : OG_MEASURE_PRE_TIMEOUT)) {
+    OG_MeasureFail(34U, "BASELINE_TIMEOUT");
     return;
   }
-  if (!OG_MeterHealthy(&s_hlw, now)) {
+  if (OG_MeterError(&s_hlw, now) != NULL) {
     OG_MeasureFail(35U, "METER_LOST_DURING_MEASURE");
     return;
   }
   if (s_hlw.frame_ok_cnt == s_measure.last_frame_count) return;
   s_measure.last_frame_count = s_hlw.frame_ok_cnt;
-
   if (s_measure.state == OG_MEAS_PRE_COLLECT) {
-    if (s_measure.pre_count == 0U) {
-      s_measure.v_min = s_hlw.voltage_x100;
-      s_measure.v_max = s_hlw.voltage_x100;
-      s_measure.p_min = s_hlw.power_x10;
-      s_measure.p_max = s_hlw.power_x10;
-    } else {
-      if (s_hlw.voltage_x100 < s_measure.v_min) s_measure.v_min = s_hlw.voltage_x100;
-      if (s_hlw.voltage_x100 > s_measure.v_max) s_measure.v_max = s_hlw.voltage_x100;
-      if (s_hlw.power_x10 < s_measure.p_min) s_measure.p_min = s_hlw.power_x10;
-      if (s_hlw.power_x10 > s_measure.p_max) s_measure.p_max = s_hlw.power_x10;
-    }
-    s_measure.pre_v_sum += s_hlw.voltage_x100;
-    s_measure.pre_i_sum += s_hlw.current_mA;
-    s_measure.pre_p_sum += s_hlw.power_x10;
-    s_measure.pre_count++;
-    if (s_measure.pre_count >= 5U) {
-      uint32_t mean_v = (uint32_t)(s_measure.pre_v_sum / s_measure.pre_count);
-      uint32_t mean_p = (uint32_t)(s_measure.pre_p_sum / s_measure.pre_count);
-      bool v_stable = OG_StableRange(s_measure.v_min, s_measure.v_max, mean_v, 1U, 100U);
-      bool p_stable = OG_StableRange(s_measure.p_min, s_measure.p_max, mean_p, 10U, 100U);
-      if (v_stable && p_stable) {
-        s_measure.pre_v_x100 = mean_v;
-        s_measure.pre_i_mA = (uint32_t)(s_measure.pre_i_sum / s_measure.pre_count);
-        s_measure.pre_p_x10 = mean_p;
-      if (s_probe_last_off_ms != 0U && (now - s_probe_last_off_ms) < OG_PROBE_MIN_OFF_MS) {
-          OG_MeasureFail(36U, "PROBE_COOLDOWN");
-          return;
-        }
-        s_measure.state = OG_MEAS_PROBE_SETTLE;
-        s_measure.probe_started_ms = now;
-        s_measure.last_probe_ms = now;
-        OG_SetRelayK1(true);
-      } else if (now - s_measure.started_ms > OG_MEASURE_PRE_TIMEOUT) {
-        OG_MeasureFail(37U, "BASELINE_UNSTABLE");
-      } else {
-        s_measure.pre_count = 0U;
-        s_measure.pre_v_sum = 0U;
-        s_measure.pre_i_sum = 0U;
-        s_measure.pre_p_sum = 0U;
-        s_measure.v_min = UINT32_MAX;
-        s_measure.v_max = 0U;
-        s_measure.p_min = UINT32_MAX;
-        s_measure.p_max = 0U;
-      }
-    }
-  } else if (s_measure.state == OG_MEAS_PROBE_SETTLE) {
-    if (now - s_measure.probe_started_ms >= OG_PROBE_SETTLE_MS) {
-      s_measure.state = OG_MEAS_PROBE_COLLECT;
-      s_measure.probe_count = 0U;
-      s_measure.probe_v_sum = 0U;
-      s_measure.probe_i_sum = 0U;
-      s_measure.probe_p_sum = 0U;
-      s_measure.v_min = UINT32_MAX;
-      s_measure.v_max = 0U;
-      s_measure.p_min = UINT32_MAX;
-      s_measure.p_max = 0U;
-    }
-  } else if (s_measure.state == OG_MEAS_PROBE_COLLECT) {
-    if (s_hlw.voltage_x100 < s_measure.v_min) s_measure.v_min = s_hlw.voltage_x100;
-    if (s_hlw.voltage_x100 > s_measure.v_max) s_measure.v_max = s_hlw.voltage_x100;
-    if (s_hlw.power_x10 < s_measure.p_min) s_measure.p_min = s_hlw.power_x10;
-    if (s_hlw.power_x10 > s_measure.p_max) s_measure.p_max = s_hlw.power_x10;
-    s_measure.probe_v_sum += s_hlw.voltage_x100;
-    s_measure.probe_i_sum += s_hlw.current_mA;
-    s_measure.probe_p_sum += s_hlw.power_x10;
-    s_measure.probe_count++;
-    if (s_measure.probe_count >= 4U) {
-      uint32_t mean_v = (uint32_t)(s_measure.probe_v_sum / s_measure.probe_count);
-      uint32_t mean_p = (uint32_t)(s_measure.probe_p_sum / s_measure.probe_count);
-      bool v_stable = OG_StableRange(s_measure.v_min, s_measure.v_max, mean_v, 1U, 100U);
-      bool p_stable = OG_StableRange(s_measure.p_min, s_measure.p_max, mean_p, 10U, 100U);
-      if (v_stable && p_stable) OG_MeasureComplete();
-      else if (now - s_measure.probe_started_ms >= OG_PROBE_MAX_MS) OG_MeasureFail(38U, "MEASURE_STABILITY_TIMEOUT");
-      else {
-        uint32_t last_v = s_hlw.voltage_x100;
-        uint32_t last_i = s_hlw.current_mA;
-        uint32_t last_p = s_hlw.power_x10;
-        s_measure.probe_count = 1U;
-        s_measure.probe_v_sum = last_v;
-        s_measure.probe_i_sum = last_i;
-        s_measure.probe_p_sum = last_p;
-        s_measure.v_min = last_v;
-        s_measure.v_max = last_v;
-        s_measure.p_min = last_p;
-        s_measure.p_max = last_p;
-      }
-    }
+    OG_CollectBaseline(now);
+    return;
   }
+  /* Count only frames with V, I and P updates. Protection runs during settling. */
+  if ((s_hlw.data_upd_reg & 0x70U) != 0x70U || s_hlw.i_reg == 0U) return;
+  if (s_measure.state == OG_MEAS_PROBE_SETTLE) {
+    /* Count the first fresh frame after settling, never a pre-settle reading. */
+    if (s_hlw.last_rx_tick - s_measure.probe_started_ms < OG_PROBE_SETTLE_MS) return;
+    s_measure.state = OG_MEAS_PROBE_COLLECT;
+  }
+  if (s_measure.state == OG_MEAS_PROBE_COLLECT) OG_CollectProbe();
 }
 
 static void OG_StartMeasure(uint16_t seq)
@@ -942,7 +1041,7 @@ static void OG_StartMeasure(uint16_t seq)
     OG_Send(seq, "NACK", "CODE=FAULT_LATCHED");
     return;
   }
-  if (!OG_MeterHealthy(&s_hlw, now)) {
+  if (!OG_MeterReady(&s_hlw, now)) {
     OG_Send(seq, "NACK", "CODE=METER_FAULT");
     return;
   }
@@ -955,18 +1054,23 @@ static void OG_StartMeasure(uint16_t seq)
     return;
   }
   OG_MeasureReset(now, seq);
-  OG_Send(seq, "ACK", "CMD=RUN_MEASURE,STATE=QUEUED");
+  char response[64];
+  (void)snprintf(response, sizeof(response), "CMD=RUN_MEASURE,STATE=QUEUED,PRE_MS=%lu",
+                 (unsigned long)(s_measure.light_baseline ? OG_LIGHT_BASELINE_MS : OG_MEASURE_PRE_TIMEOUT));
+  OG_Send(seq, "ACK", response);
 }
 
 static void OG_SendConfig(uint16_t seq)
 {
   char fields[OG_TX_FRAME_MAX];
   (void)snprintf(fields, sizeof(fields),
-                 "CHECK_ENABLED=%u,PERIOD_MIN=%u,LOCAL_MIN=%u,WEEK_MASK=%u,POWER_WARN_W=%u,POWER_TRIP_W=%u,TEMP_WARN_X10=%u,TEMP_TRIP_X10=%u",
+                 "CHECK_ENABLED=%u,PERIOD_MIN=%u,LOCAL_MIN=%u,WEEK_MASK=%u,POWER_WARN_W=%u,POWER_TRIP_W=%u,TEMP_WARN_X10=%u,TEMP_TRIP_X10=%u,"
+                 "BASE_R_MOHM=%lu,R_TRIP_MOHM=%u,DELTA_TRIP_MOHM=%u",
                  (unsigned)s_config.check_enabled, (unsigned)s_config.period_min, (unsigned)s_config.local_minute,
                  (unsigned)s_config.week_mask, (unsigned)s_config.power_warn_w,
                  (unsigned)s_config.power_trip_w, (unsigned)s_config.temp_warn_x10,
-                 (unsigned)s_config.temp_trip_x10);
+                 (unsigned)s_config.temp_trip_x10, (unsigned long)s_config.baseline_r_mohm,
+                 (unsigned)OG_R_TRIP_MOHM, (unsigned)s_config.delta_trip_mohm);
   OG_Send(seq, "CONFIG", fields);
 }
 
@@ -1048,7 +1152,7 @@ static void OG_SetOutput(uint16_t seq, char *fields)
   if (strcmp(device, "K1") == 0) {
     uint32_t now = HAL_GetTick();
     if (on) {
-      if (s_boot_state != OG_BOOT_READY || !OG_MeterHealthy(&s_hlw, now) || s_fault_latched) {
+      if (s_boot_state != OG_BOOT_READY || !OG_MeterReady(&s_hlw, now) || s_fault_latched) {
         OG_Send(seq, "NACK", "CODE=SAFETY_INTERLOCK");
         return;
       }
@@ -1068,8 +1172,8 @@ static void OG_SetOutput(uint16_t seq, char *fields)
     } else {
       if (s_measure.state != OG_MEAS_IDLE) OG_MeasureFail(46U, "MEASURE_CANCELLED_K1_OFF");
       else {
+        if (s_k1_on) s_probe_last_off_ms = now;
         OG_SetRelayK1(false);
-        s_probe_last_off_ms = now;
       }
     }
   } else if (strcmp(device, "K2") == 0) {
@@ -1077,11 +1181,9 @@ static void OG_SetOutput(uint16_t seq, char *fields)
                              s_hlw.power_x10 >= (uint32_t)s_config.power_trip_w * 10U;
     bool temperature_trip_active = s_temp_valid && s_config.temp_trip_x10 > 0U &&
                                    s_temp_reading.temp_x10 >= (int16_t)s_config.temp_trip_x10;
-    bool resistance_trip_active = s_config.baseline_r_mohm > 0U && s_config.delta_trip_mohm > 0U &&
-                                  s_measure.result_r_mohm >= s_config.baseline_r_mohm + s_config.delta_trip_mohm;
-    if (on && (!OG_MeterHealthy(&s_hlw, HAL_GetTick()) || s_fault_latched ||
+    if (on && (s_measure.state != OG_MEAS_IDLE || !OG_MeterReady(&s_hlw, HAL_GetTick()) || s_fault_latched ||
                s_boot_state != OG_BOOT_READY || power_trip_active || temperature_trip_active ||
-               resistance_trip_active)) {
+               OG_ResistanceTrip())) {
       OG_Send(seq, "NACK", "CODE=SAFETY_INTERLOCK");
       return;
     }
@@ -1109,7 +1211,7 @@ static void OG_SetOutput(uint16_t seq, char *fields)
   (void)snprintf(response, sizeof(response),
                  "RESULT=OK,K1=%u,K2=%u,K1_MAX_MS=%u,LED_G=%u,LED_Y=%u,LED_R=%u,BUZZER=%u,FB=GPIO_COMMAND_ONLY",
                  s_k1_on ? 1U : 0U, s_k2_on ? 1U : 0U,
-                 OG_PROBE_MAX_MS,
+                 OG_MANUAL_K1_MAX_MS,
                  HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_SET ? 1U : 0U,
                  HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_SET ? 1U : 0U,
                  HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_5) == GPIO_PIN_SET ? 1U : 0U,
@@ -1129,7 +1231,7 @@ static void OG_ClearFault(uint16_t seq)
     OG_Send(seq, "NACK", "CODE=BUSY");
     return;
   }
-  if (!OG_MeterHealthy(&s_hlw, now) || s_boot_frame_count < 3U) {
+  if (!OG_MeterReady(&s_hlw, now) || s_boot_frame_count < 3U) {
     OG_Send(seq, "NACK", "CODE=METER_NOT_RECOVERED");
     return;
   }
@@ -1142,8 +1244,8 @@ static void OG_ClearFault(uint16_t seq)
       (s_latched_fault_code == 11U && (!s_temp_valid ||
        (s_config.temp_trip_x10 > 0U && s_temp_reading.temp_x10 >= (int16_t)s_config.temp_trip_x10))) ||
       (s_latched_fault_code == 12U && (s_valid_measure_seq <= s_fault_measure_seq ||
-       s_config.baseline_r_mohm == 0U || s_config.delta_trip_mohm == 0U ||
-       s_measure.result_r_mohm >= s_config.baseline_r_mohm + s_config.delta_trip_mohm))) {
+       s_config.baseline_r_mohm == 0U || !s_measure.result_valid ||
+       s_measure.error != 0U || OG_ResistanceTrip()))) {
     OG_Send(seq, "NACK", "CODE=FAULT_STILL_ACTIVE");
     return;
   }
@@ -1373,18 +1475,15 @@ static void OG_BootTick(uint32_t now)
     s_boot_state = OG_BOOT_WAIT_METER;
     OG_Event(OG_LOG_CODE_BOOT, "BOOT_SELF_TEST_DONE", "METER_CHECK");
   }
-  if (s_hlw.frame_ok_cnt != s_boot_last_frame) {
+  if (!OG_MeterReady(&s_hlw, now)) {
+    s_boot_frame_count = 0U;
+    s_meter_recovered_reported = false;
+  } else if (s_hlw.frame_ok_cnt != s_boot_last_frame) {
     s_boot_last_frame = s_hlw.frame_ok_cnt;
-    if (OG_MeterHealthy(&s_hlw, now)) {
-      s_boot_frame_count++;
-      if (!s_meter_reported) {
-        s_meter_reported = true;
-        OG_Event(OG_LOG_CODE_BOOT, "MODULE_RESULT", "MODULE=METER,RESULT=VALID_FRAMES");
-      }
-    }
-    else {
-      s_boot_frame_count = 0U;
-      s_meter_recovered_reported = false;
+    if (s_boot_frame_count < 3U) s_boot_frame_count++;
+    if (!s_meter_reported) {
+      s_meter_reported = true;
+      OG_Event(OG_LOG_CODE_BOOT, "MODULE_RESULT", "MODULE=METER,RESULT=VALID_FRAMES");
     }
   }
   if (s_boot_state == OG_BOOT_WAIT_METER && s_boot_frame_count >= 3U) {
@@ -1401,7 +1500,8 @@ static void OG_BootTick(uint32_t now)
       OG_SetLeds(true, false, false);
       OG_Event(OG_LOG_CODE_READY, "BOOT_READY", "K2_ON_METER_OK");
     }
-  } else if (s_boot_state == OG_BOOT_WAIT_METER && age >= OG_METER_BOOT_TIMEOUT) {
+  } else if (s_boot_state == OG_BOOT_WAIT_METER && age >= OG_METER_BOOT_TIMEOUT &&
+             (!HLW8032_IsLightLoad(&s_hlw) || age >= HLW8032_LIGHT_POWER_TIMEOUT_MS)) {
     s_boot_state = OG_BOOT_DEGRADED;
     if (!s_fault_latched) OG_LatchFault(1U);
     OG_SetRelayK2(false);
@@ -1451,8 +1551,8 @@ static void OG_TemperatureTick(uint32_t now)
 
 static void OG_ProtectionTick(uint32_t now)
 {
-  bool meter_ok = OG_MeterHealthy(&s_hlw, now);
-  if (s_k2_on && !meter_ok) {
+  const char *meter_error = OG_MeterError(&s_hlw, now);
+  if (s_k2_on && meter_error != NULL) {
     if (s_measure.state != OG_MEAS_IDLE || s_k1_on) OG_MeasureFail(42U, "METER_LOST_ABORT");
     else OG_SetRelayK1(false);
     OG_SetRelayK2(false);
@@ -1461,7 +1561,7 @@ static void OG_ProtectionTick(uint32_t now)
     s_boot_frame_count = 0U;
     s_meter_recovered_reported = false;
     OG_SetLeds(false, false, true);
-    OG_Event(OG_LOG_CODE_FAULT, "METER_LOST_K2_OFF", "LATCHED");
+    OG_Event(OG_LOG_CODE_FAULT, "METER_LOST_K2_OFF", meter_error);
   }
   if (s_k2_on && s_config.power_trip_w > 0U && s_hlw.power_x10 >= (uint32_t)s_config.power_trip_w * 10U) {
     if (s_measure.state != OG_MEAS_IDLE || s_k1_on) OG_MeasureFail(43U, "POWER_TRIP_ABORT");
@@ -1471,8 +1571,7 @@ static void OG_ProtectionTick(uint32_t now)
     OG_SetLeds(false, false, true);
     OG_Event(OG_LOG_CODE_FAULT, "POWER_TRIP", "K2_OFF_LATCHED");
   }
-  if (s_k2_on && s_config.baseline_r_mohm > 0U && s_config.delta_trip_mohm > 0U &&
-      s_measure.result_r_mohm >= s_config.baseline_r_mohm + s_config.delta_trip_mohm) {
+  if (s_k2_on && OG_ResistanceTrip()) {
     if (s_measure.state != OG_MEAS_IDLE || s_k1_on) OG_MeasureFail(44U, "HIGH_DELTA_R_ABORT");
     else OG_SetRelayK1(false);
     OG_SetRelayK2(false);
@@ -1516,7 +1615,7 @@ void OG_Init(UART_HandleTypeDef *console_uart, UART_HandleTypeDef *temperature_u
   s_config.temp_trip_x10 = 800U;
   s_config.baseline_r_mohm = 0U;
   s_config.delta_warn_mohm = 250U;
-  s_config.delta_trip_mohm = 800U;
+  s_config.delta_trip_mohm = OG_DELTA_TRIP_MOHM;
   s_temp_valid = false;
   s_temp_reading.status = NTA8A01_ERR_TIMEOUT;
   s_time_valid = false;
@@ -1544,10 +1643,11 @@ void OG_Init(UART_HandleTypeDef *console_uart, UART_HandleTypeDef *temperature_u
 
 void OG_Tick(void)
 {
-  uint32_t now = HAL_GetTick();
   HLW8032_Process();
   HLW8032_GetData(&s_hlw);
   OG_ProcessRx();
+  /* Parse_Frame can timestamp a new frame on the next millisecond. */
+  uint32_t now = HAL_GetTick();
   OG_BootTick(now);
   OG_ProtectionTick(now);
   OG_MeasureTick(now);

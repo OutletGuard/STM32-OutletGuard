@@ -21,6 +21,10 @@ extern "C" {
 
 #define HLW8032_FRAME_LEN         24U
 #define HLW8032_TIMEOUT_MS        1500U
+#define HLW8032_POWER_TIMEOUT_MS  5000U
+#define HLW8032_LOAD_STEP_MS      HLW8032_POWER_TIMEOUT_MS
+#define HLW8032_LIGHT_POWER_TIMEOUT_MS 20000U
+#define HLW8032_LIGHT_VA          10U
 
 typedef struct {
   bool     valid;           /* At least one valid frame received recently */
@@ -28,6 +32,8 @@ typedef struct {
   bool     v_overflow;      /* Voltage near 0 / overflow */
   bool     i_overflow;      /* Current near 0 / no load */
   bool     p_overflow;      /* Power near 0 / no load */
+  bool     power_valid;     /* A power sample exists in this receive session */
+  bool     power_pending;   /* A load step needs a new P update before reuse */
 
   uint32_t voltage_x100;    /* Vrms * 100  (e.g. 22045 -> 220.45 V) */
   uint32_t current_mA;      /* Irms in mA  (e.g. 221   -> 0.221 A)  */
@@ -56,7 +62,13 @@ typedef struct {
   uint32_t rx_byte_cnt;     /* Total raw bytes received on USART1 */
   uint8_t  recent_raw[24];  /* Last 24 raw bytes for debugging even if unsynced */
   uint8_t  recent_raw_len;
+  uint32_t last_power_tick; /* Only advanced by a usable active power update */
+  uint32_t load_step_tick;  /* First load threshold crossing since the last P update */
 } HLW8032_Data_t;
+
+bool HLW8032_IsLightLoad(const HLW8032_Data_t *meter);
+bool HLW8032_PowerFresh(const HLW8032_Data_t *meter, uint32_t now);
+bool HLW8032_PowerPending(const HLW8032_Data_t *meter, uint32_t now);
 
 /**
  * @brief Initialize HLW8032 interrupt-driven receiver on given UART (USART1)
